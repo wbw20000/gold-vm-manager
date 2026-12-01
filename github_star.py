@@ -16,7 +16,7 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 REPOSITORY = 'wbw20000/gold-vm-manager'
 REPOSITORY_ID = '1461245050'
 # Public GitHub App client ID; never put a client secret in a desktop bundle.
-CLIENT_ID = ''
+CLIENT_ID = 'Iv23liKrsRO8PwaupOfm'
 DEVICE_URL = 'https://github.com/login/device/code'
 TOKEN_URL = 'https://github.com/login/oauth/access_token'
 VERIFY_URL = 'https://github.com/login/device'

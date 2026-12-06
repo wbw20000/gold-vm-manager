@@ -1,0 +1,108 @@
+{
+  "schema": 1,
+  "repo": "wbw20000/gold-vm-manager",
+  "updated_at": "2026-12-06T14:35:42Z",
+  "updated_date_utc": "2026-12-06",
+  "stars": 10,
+  "forks": 6,
+  "traffic_available": true,
+  "clones_14d_count": 629,
+  "clones_14d_uniques": 300,
+  "views_14d_count": 402,
+  "views_14d_uniques": 149,
+  "latest_release": "v1.7.7",
+  "release_downloads_total": 53,
+  "release_dmg_total": 18,
+  "latest_release_downloads": 8,
+  "latest_release_dmg_downloads": 7,
+  "daily": {
+    "2026-11-22": {
+      "clones": 50,
+      "unique_cloners": 21,
+      "views": 7,
+      "unique_visitors": 6
+    },
+    "2026-11-23": {
+      "clones": 57,
+      "unique_cloners": 27,
+      "views": 83,
+      "unique_visitors": 12
+    },
+    "2026-11-24": {
+      "clones": 48,
+      "unique_cloners": 24,
+      "views": 40,
+      "unique_visitors": 18
+    },
+    "2026-11-25": {
+      "clones": 19,
+      "unique_cloners": 11,
+      "views": 22,
+      "unique_visitors": 17
+    },
+    "2026-11-26": {
+      "clones": 28,
+      "unique_cloners": 17,
+      "views": 10,
+      "unique_visitors": 8
+    },
+    "2026-11-27": {
+      "clones": 16,
+      "unique_cloners": 7,
+      "views": 22,
+      "unique_visitors": 14
+    },
+    "2026-11-28": {
+      "clones": 12,
+      "unique_cloners": 6,
+      "views": 3,
+      "unique_visitors": 3
+    },
+    "2026-11-29": {
+      "clones": 21,
+      "unique_cloners": 12,
+      "views": 1,
+      "unique_visitors": 1
+    },
+    "2026-11-30": {
+      "clones": 18,
+      "unique_cloners": 11,
+      "views": 40,
+      "unique_visitors": 13
+    },
+    "2026-12-01": {
+      "clones": 48,
+      "unique_cloners": 30,
+      "views": 65,
+      "unique_visitors": 23
+    },
+    "2026-12-02": {
+      "clones": 11,
+      "unique_cloners": 11,
+      "views": 19,
+      "unique_visitors": 14
+    },
+    "2026-12-03": {
+      "clones": 52,
+      "unique_cloners": 40,
+      "views": 38,
+      "unique_visitors": 19
+    },
+    "2026-12-04": {
+      "clones": 117,
+      "unique_cloners": 60,
+      "views": 26,
+      "unique_visitors": 20
+    },
+    "2026-12-05": {
+      "clones": 132,
+      "unique_cloners": 67,
+      "views": 26,
+      "unique_visitors": 14
+    },
+    "2026-12-06": {
+      "release_total": 53,
+      "release_delta": null
+    }
+  }
+}

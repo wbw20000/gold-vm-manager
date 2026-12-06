@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "repo": "wbw20000/gold-vm-manager",
-  "updated_at": "2026-12-06T14:35:42Z",
+  "updated_at": "2026-12-06T14:37:44Z",
   "updated_date_utc": "2026-12-06",
   "stars": 10,
   "forks": 6,
-  "traffic_available": true,
+  "traffic_available": false,
   "clones_14d_count": 629,
   "clones_14d_uniques": 300,
   "views_14d_count": 402,

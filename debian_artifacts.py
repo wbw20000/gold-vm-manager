@@ -29,7 +29,33 @@ import urllib.request
 import uuid
 
 _HEX_RE = re.compile(r'^[0-9a-f]+$')
-USER_AGENT = 'GoldVMManager/1.7.13'
+USER_AGENT = 'GoldVMManager/1.7.14'
+_ALLOWED_EXTRA_HEADERS = frozenset({'Range', 'If-Range'})
+_STRONG_ETAG_RE = re.compile(r'^"[\x21\x23-\x7e]{1,200}"$')
+_CONTENT_RANGE_RE = re.compile(r'^bytes ([0-9]{1,12})-([0-9]{1,12})/([0-9]{1,12})$')
+_CONTENT_LENGTH_RE = re.compile(r'^[0-9]{1,15}$')
+_PART_META_MAX_BYTES = 8 * 1024
+_PART_META_KEYS = frozenset({
+    'schema',
+    'artifact_key',
+    'expected_size',
+    'hash_algo',
+    'expected_digest',
+    'verified_offset',
+})
+_CLEARABLE_IMAGE_RE = re.compile(r'^debian-13-genericcloud-(arm64|amd64)-\d{8}-\d+\.(tar\.xz|qcow2)$')
+_CLEARABLE_EXACT_FILES = frozenset({
+    'debian-13-genericcloud-arm64.part',
+    'debian-13-genericcloud-arm64.part.meta.json',
+    'debian-13-genericcloud-arm64.part.lock',
+    'debian-13-genericcloud-amd64.part',
+    'debian-13-genericcloud-amd64.part.meta.json',
+    'debian-13-genericcloud-amd64.part.lock',
+    'apt-cache-amd64.qcow2',
+    'apt-cache-amd64.dirty',
+})
+_CLEARABLE_PREFIXES = ('.debian13-', '.staged-')
+_CLEARABLE_DIRS = frozenset({'apt-archives-arm64'})
 
 import diagnostics as diag
 import managed_registry as registry
@@ -399,10 +425,27 @@ class _WindowsAutoRootHTTPSHandler(urllib.request.HTTPSHandler):
             raise
 
 
-def pinned_urlopen(artifact: PinnedArtifact, *, timeout: int = 180, proxy_port: int | None = None, cancel_check=None):
+def pinned_urlopen(
+    artifact: PinnedArtifact,
+    *,
+    timeout: int = 180,
+    proxy_port: int | None = None,
+    cancel_check=None,
+    extra_headers: dict[str, str] | None = None,
+):
     parsed = urllib.parse.urlsplit(artifact.url)
     if parsed.scheme != 'https' or not _host_allowed(parsed.hostname or '', artifact.allowed_hosts):
         raise DebianArtifactError('disallowed_url', '下载地址不在受信任白名单内')
+    req_headers: dict[str, str] = {'User-Agent': USER_AGENT}
+    if extra_headers is not None:
+        if not isinstance(extra_headers, dict):
+            raise ValueError('extra_headers must be a dict')
+        for k, v in extra_headers.items():
+            if type(k) is not str or k not in _ALLOWED_EXTRA_HEADERS:
+                raise ValueError(f'Disallowed extra header: {k!r}')
+            if type(v) is not str or '\r' in v or '\n' in v or not v:
+                raise ValueError(f'Invalid header value for {k!r}')
+            req_headers[k] = v
     proxies = {}
     if proxy_port is not None:
         if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
@@ -416,7 +459,7 @@ def pinned_urlopen(artifact: PinnedArtifact, *, timeout: int = 180, proxy_port: 
     if pcompat.IS_WINDOWS:
         handlers.append(_WindowsAutoRootHTTPSHandler(artifact.allowed_hosts, proxy_port=proxy_port, cancel_check=cancel_check))
     opener = urllib.request.build_opener(*handlers)
-    req = urllib.request.Request(artifact.url, headers={'User-Agent': USER_AGENT})
+    req = urllib.request.Request(artifact.url, headers=req_headers)
     try:
         resp = opener.open(req, timeout=timeout)
         try:
@@ -467,6 +510,353 @@ def verify_digest(artifact: PinnedArtifact, path: Path) -> bool:
 
 def sha256_file(path: Path) -> str:
     return hash_file(path, 'sha256')
+
+
+def _header_values(headers: object, name: str) -> list[str]:
+    """Extract all header values for `name` (case-insensitive) from HTTPMessage or plain dict."""
+    if headers is None:
+        return []
+    get_all = getattr(headers, 'get_all', None)
+    if callable(get_all):
+        vals = get_all(name)
+        if not vals:
+            return []
+        return [str(v) for v in vals if v is not None]
+    if isinstance(headers, dict):
+        target = name.lower()
+        out: list[str] = []
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == target and v is not None:
+                if isinstance(v, (list, tuple)):
+                    out.extend(str(item) for item in v if item is not None)
+                else:
+                    out.append(str(v))
+        return out
+    getter = getattr(headers, 'get', None)
+    if callable(getter):
+        val = getter(name)
+        return [str(val)] if val is not None else []
+    return []
+
+
+def validate_strong_etag(value: object) -> str:
+    if type(value) is not str or _STRONG_ETAG_RE.fullmatch(value) is None:
+        raise DebianArtifactError('debian_bad_response', '镜像返回的 ETag 格式无效')
+    return value
+
+
+def validate_identity_encoding(headers: object) -> None:
+    """Refuse compressed Content-Encoding on binary/resumed responses."""
+    for raw in _header_values(headers, 'Content-Encoding'):
+        for tok in raw.split(','):
+            cleaned = tok.strip().lower()
+            if cleaned and cleaned != 'identity':
+                raise DebianArtifactError('debian_bad_response', '镜像返回了不支持的内容压缩编码')
+
+
+def validate_not_multipart(headers: object) -> None:
+    """Refuse multipart/byteranges responses."""
+    for raw in _header_values(headers, 'Content-Type'):
+        if raw.strip().lower().startswith('multipart/'):
+            raise DebianArtifactError('debian_bad_response', '拒绝处理 multipart 分段响应')
+
+
+def validate_content_length(headers: object, *, expected_length: int) -> int | None:
+    """Validate optional Content-Length header strictly matches expected_length."""
+    vals = _header_values(headers, 'Content-Length')
+    if not vals:
+        return None
+    if len(vals) > 1:
+        raise DebianArtifactError('debian_bad_response', '镜像返回了重复的 Content-Length 头')
+    raw = vals[0].strip()
+    if not _CONTENT_LENGTH_RE.fullmatch(raw):
+        raise DebianArtifactError('debian_bad_response', '镜像返回的 Content-Length 无效')
+    val = int(raw)
+    if val != expected_length:
+        raise DebianArtifactError('debian_bad_response', '镜像返回的体积与预期不一致')
+    return val
+
+
+def validate_content_range(
+    headers: object,
+    *,
+    expected_offset: int,
+    expected_total: int,
+) -> tuple[int, int, int]:
+    """Strictly validate HTTP 206 Content-Range covers [expected_offset, expected_total - 1]/expected_total."""
+    vals = _header_values(headers, 'Content-Range')
+    if len(vals) != 1:
+        raise DebianArtifactError('debian_bad_content_range', '镜像返回的 Content-Range 头缺失或重复')
+    m = _CONTENT_RANGE_RE.fullmatch(vals[0].strip())
+    if m is None:
+        raise DebianArtifactError('debian_bad_content_range', '镜像返回的 Content-Range 格式无效')
+    start, end, total = (int(g) for g in m.groups())
+    if start != expected_offset or total != expected_total or end != expected_total - 1 or start > end:
+        raise DebianArtifactError('debian_bad_content_range', '镜像返回的 Content-Range 与续传区间不匹配')
+    return start, end, total
+
+
+def part_paths(cdir: Path, artifact: PinnedArtifact) -> tuple[Path, Path, Path]:
+    """Return deterministic (part_path, meta_path, lock_path) for a pinned artifact."""
+    return (
+        cdir / f'{artifact.key}.part',
+        cdir / f'{artifact.key}.part.meta.json',
+        cdir / f'{artifact.key}.part.lock',
+    )
+
+
+def read_part_meta(meta_path: Path, artifact: PinnedArtifact) -> dict | None:
+    """Fail-closed reader for .part.meta.json (strict key set, size <= 8 KiB, content-bound)."""
+    if not meta_path.exists() or pcompat.is_reparse_or_symlink(meta_path):
+        return None
+    try:
+        open_flags = os.O_RDONLY | (0 if pcompat.IS_WINDOWS else os.O_NONBLOCK)
+        fd = pcompat.open_nofollow(meta_path, open_flags)
+    except (OSError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0 or st.st_size > _PART_META_MAX_BYTES:
+            return None
+        if pcompat.IS_WINDOWS:
+            if not pcompat.verify_windows_owner(meta_path, is_dir=False):
+                return None
+        elif st.st_uid != os.getuid():
+            return None
+        chunks: list[bytes] = []
+        remaining = st.st_size + 1
+        while remaining > 0:
+            buf = os.read(fd, min(8192, remaining))
+            if not buf:
+                break
+            chunks.append(buf)
+            remaining -= len(buf)
+        raw = b''.join(chunks)
+        if len(raw) > _PART_META_MAX_BYTES:
+            return None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        obj = json.loads(raw.decode('utf-8'))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if type(obj) is not dict or set(obj.keys()) != _PART_META_KEYS:
+        return None
+    if obj.get('schema') != 1:
+        return None
+    if obj.get('artifact_key') != artifact.key:
+        return None
+    if type(obj.get('expected_size')) is not int or obj['expected_size'] != artifact.size_bytes:
+        return None
+    if obj.get('hash_algo') != artifact.hash_algo:
+        return None
+    if obj.get('expected_digest') != artifact.digest:
+        return None
+    voff = obj.get('verified_offset')
+    if type(voff) is not int or not (0 <= voff <= artifact.size_bytes):
+        return None
+    return obj
+
+
+def write_part_meta(meta_path: Path, artifact: PinnedArtifact, verified_offset: int) -> None:
+    """Atomically write content-bound .part.meta.json after fsync of .part."""
+    if type(verified_offset) is not int or not (0 <= verified_offset <= artifact.size_bytes):
+        raise ValueError('verified_offset out of bounds')
+    payload = {
+        'schema': 1,
+        'artifact_key': artifact.key,
+        'expected_size': artifact.size_bytes,
+        'hash_algo': artifact.hash_algo,
+        'expected_digest': artifact.digest,
+        'verified_offset': verified_offset,
+    }
+    registry.write_private(meta_path, payload)
+
+
+def open_verified_part_fd(part_path: Path) -> tuple[int, os.stat_result]:
+    """Open or create a .part file with O_NOFOLLOW and verify ownership/nlink BEFORE any write/truncate."""
+    if pcompat.is_reparse_or_symlink(part_path):
+        raise DebianArtifactError('unsafe_partial_file', '下载断点文件为符号链接，已拒绝')
+    try:
+        pre = part_path.lstat()
+    except FileNotFoundError:
+        pre = None
+    except OSError:
+        raise DebianArtifactError('unsafe_partial_file', '无法检查下载断点文件状态') from None
+    if pre is not None and (not stat.S_ISREG(pre.st_mode) or pre.st_nlink != 1):
+        raise DebianArtifactError('unsafe_partial_file', '下载断点文件类型或硬链接数不安全')
+
+    flags = os.O_RDWR | os.O_CREAT | (0 if pcompat.IS_WINDOWS else os.O_NONBLOCK)
+    try:
+        fd = pcompat.open_nofollow(part_path, flags, 0o600)
+    except (OSError, ValueError):
+        raise DebianArtifactError('unsafe_partial_file', '无法安全打开下载断点文件') from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise DebianArtifactError('unsafe_partial_file', '下载断点文件不是普通单链接文件')
+        if pcompat.IS_WINDOWS:
+            pcompat.harden_private_path(part_path, is_dir=False)
+            if not pcompat.verify_windows_owner(part_path, is_dir=False):
+                raise DebianArtifactError('unsafe_partial_file', '下载断点文件权限或归属异常')
+        else:
+            if st.st_uid != os.getuid():
+                raise DebianArtifactError('unsafe_partial_file', '下载断点文件属主异常')
+            os.fchmod(fd, 0o600)
+        return fd, st
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def hash_open_fd(fd: int, expected_size: int, algo: str = 'sha256') -> tuple[str, int]:
+    """Hash an already-open .part fd from offset 0 and detect concurrent fstat mutation."""
+    if algo not in ('sha256', 'sha512'):
+        raise ValueError(f'Unsupported hash algorithm: {algo}')
+    before = os.fstat(fd)
+    os.lseek(fd, 0, os.SEEK_SET)
+    h = hashlib.new(algo)
+    total = 0
+    while True:
+        chunk = os.read(fd, 1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > expected_size:
+            raise DebianArtifactError('debian_size_exceeded', '下载断点文件体积超出预期')
+        h.update(chunk)
+    after = os.fstat(fd)
+    if ((before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            or total != before.st_size):
+        raise DebianArtifactError('debian_partial_changed', '下载断点文件在校验期间发生变化')
+    return h.hexdigest(), total
+
+
+def safe_rmtree_nofollow(path: Path) -> int:
+    """Recursively remove a directory tree without ever following symlinks/reparse points; returns freed bytes."""
+    path = Path(path)
+    freed = 0
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return 0
+    if pcompat.is_reparse_or_symlink(path) or not stat.S_ISDIR(st.st_mode):
+        try:
+            path.unlink()
+            return st.st_size if stat.S_ISREG(st.st_mode) else 0
+        except OSError:
+            return 0
+    try:
+        with os.scandir(path) as it:
+            entries = list(it)
+    except OSError:
+        entries = []
+    for entry in entries:
+        epath = Path(entry.path)
+        try:
+            est = epath.lstat()
+        except OSError:
+            continue
+        if pcompat.is_reparse_or_symlink(epath) or not stat.S_ISDIR(est.st_mode):
+            try:
+                epath.unlink()
+                if stat.S_ISREG(est.st_mode):
+                    freed += est.st_size
+            except OSError:
+                pass
+        else:
+            freed += safe_rmtree_nofollow(epath)
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+    return freed
+
+
+def clear_golden_build_cache(state_dir: Path) -> dict:
+    """Explicit-whitelist deletion of Debian golden build download caches.
+
+    Caller MUST hold the controller golden slot and non-blocking build.lock.
+    Never touches mihomo-*, gvproxy*, or tool receipts.
+    On Windows (or when apt-cache-amd64.qcow2 exists), removes apt-cache-amd64.qcow2 FIRST
+    so a sharing violation fails closed as 'busy' without leaving a half-cleared state.
+    """
+    cdir = cache_dir(state_dir)
+    if not cdir.exists():
+        return {'ok': True, 'freed_bytes': 0, 'removed_count': 0}
+    if pcompat.is_reparse_or_symlink(cdir) or not cdir.is_dir():
+        raise DebianArtifactError('unsafe_cache_dir', '构建缓存目录路径异常')
+
+    freed = 0
+    removed = 0
+
+    # N2-3: delete apt-cache-amd64.qcow2 FIRST so any open handle fails immediately with busy
+    qcow2 = cdir / 'apt-cache-amd64.qcow2'
+    if qcow2.exists() or pcompat.is_reparse_or_symlink(qcow2):
+        try:
+            qst = qcow2.lstat()
+        except OSError:
+            qst = None
+        try:
+            qcow2.unlink()
+            removed += 1
+            if qst is not None and stat.S_ISREG(qst.st_mode):
+                freed += qst.st_size
+        except PermissionError:
+            raise DebianArtifactError('busy', '构建缓存盘正在被占用，请等待当前任务结束后重试') from None
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) in (32, 33) or exc.errno in (errno.EBUSY, errno.EACCES):
+                raise DebianArtifactError('busy', '构建缓存盘正在被占用，请等待当前任务结束后重试') from None
+            raise DebianArtifactError('cache_clear_failed', '无法删除构建缓存盘') from None
+
+    with os.scandir(cdir) as it:
+        entries = list(it)
+
+    for entry in entries:
+        name = entry.name
+        epath = Path(entry.path)
+        if name == 'apt-cache-amd64.qcow2':
+            continue
+        if name in _CLEARABLE_DIRS:
+            if pcompat.is_reparse_or_symlink(epath):
+                try:
+                    epath.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+            else:
+                freed += safe_rmtree_nofollow(epath)
+                removed += 1
+            continue
+        is_whitelisted_file = (
+            name in _CLEARABLE_EXACT_FILES
+            or _CLEARABLE_IMAGE_RE.fullmatch(name) is not None
+            or any(name.startswith(pref) for pref in _CLEARABLE_PREFIXES)
+        )
+        if not is_whitelisted_file:
+            continue
+        try:
+            est = epath.lstat()
+        except OSError:
+            continue
+        if not pcompat.is_reparse_or_symlink(epath) and stat.S_ISDIR(est.st_mode):
+            continue
+        try:
+            epath.unlink()
+            removed += 1
+            if stat.S_ISREG(est.st_mode):
+                freed += est.st_size
+        except PermissionError:
+            raise DebianArtifactError('busy', '构建缓存文件正在被占用，请稍后再试') from None
+        except OSError:
+            pass
+
+    return {'ok': True, 'freed_bytes': freed, 'removed_count': removed}
 
 
 def copy_staged_verified(staged_src: Path, dst_dir: Path, expected: PinnedArtifact) -> Path:

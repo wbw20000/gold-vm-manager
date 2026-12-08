@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import errno
 import hashlib
 import http.client
+import json
 import os
 from pathlib import Path
 import re
@@ -39,6 +40,7 @@ import urllib.error
 import urllib.parse
 
 import debian_artifacts as artifacts
+import debian_launcher
 import debian_policy
 import debian_registry
 import diagnostics as diag
@@ -64,6 +66,18 @@ _MIRROR_CONNECT_TIMEOUT_SECONDS = 30
 _OFFICIAL_CONNECT_TIMEOUT_SECONDS = 60
 _MIRROR_MIN_RATE_BYTES = 256 * 1024
 _MIRROR_SLOW_WINDOW_SECONDS = 60.0
+_PART_FSYNC_INTERVAL_BYTES = 8 * 1024 * 1024
+_APT_CACHE_ARM64_DIR_NAME = 'apt-archives-arm64'
+_APT_CACHE_AMD64_QCOW2_NAME = 'apt-cache-amd64.qcow2'
+_APT_CACHE_AMD64_DIRTY_NAME = 'apt-cache-amd64.dirty'
+_APT_CACHE_QCOW2_BYTES = 4 * 1024 * 1024 * 1024
+_APT_CACHE_MACOS_PREBUILD_MAX_BYTES = int(1.5 * 1024 * 1024 * 1024)
+_APT_CACHE_MACOS_LIVE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+_APT_CACHE_MACOS_MAX_ENTRIES = 10000
+_APT_DEB_FILENAME_RE = re.compile(
+    r'^[a-z0-9][a-z0-9.+-]+_[A-Za-z0-9.+~-]+(?:%3a[A-Za-z0-9.+~-]+)?_(arm64|amd64|all)\.deb$'
+)
+_APT_CACHE_STATS_RE = re.compile(r'^([0-9]{1,6})\s+([0-9]{1,6})\s+([01])$')
 _FALLBACK_ARTIFACT_ERROR_CODES = frozenset({
     'disallowed_redirect',
     'debian_size_exceeded',
@@ -71,6 +85,14 @@ _FALLBACK_ARTIFACT_ERROR_CODES = frozenset({
     'debian_short_read',
     'debian_mirror_slow',
     'debian_bad_response',
+    'debian_bad_content_range',
+})
+_DELETE_PART_ERROR_CODES = frozenset({
+    'debian_digest_mismatch',
+    'debian_size_exceeded',
+    'debian_bad_content_range',
+    'debian_disk_write_failed',
+    'debian_partial_changed',
 })
 
 
@@ -561,6 +583,11 @@ def _report_progress(
     packet_stats: dict | None = None,
     apt_mirror: str | None = None,
     proxy_port_configured: bool | None = None,
+    debian_image_resumed: bool | None = None,
+    apt_cache_enabled: bool | None = None,
+    apt_cache_hits: int | None = None,
+    apt_cache_rejected: int | None = None,
+    apt_cache_fallback: bool | None = None,
 ) -> None:
     if status_file is None:
         return
@@ -581,6 +608,16 @@ def _report_progress(
         payload['apt_mirror'] = apt_mirror
     if proxy_port_configured is not None:
         payload['proxy_port_configured'] = bool(proxy_port_configured)
+    if type(debian_image_resumed) is bool:
+        payload['debian_image_resumed'] = debian_image_resumed
+    if type(apt_cache_enabled) is bool:
+        payload['apt_cache_enabled'] = apt_cache_enabled
+    if type(apt_cache_hits) is int and apt_cache_hits >= 0:
+        payload['apt_cache_hits'] = apt_cache_hits
+    if type(apt_cache_rejected) is int and apt_cache_rejected >= 0:
+        payload['apt_cache_rejected'] = apt_cache_rejected
+    if type(apt_cache_fallback) is bool:
+        payload['apt_cache_fallback'] = apt_cache_fallback
     registry.write_private(status_file, payload)
 
 
@@ -598,6 +635,31 @@ def _short_download_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, 'short write to partial file')
+        written += n
+
+
+def _unlink_safe_no_symlink(path: Path) -> None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if stat.S_ISDIR(st.st_mode) and not pcompat.is_reparse_or_symlink(path):
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def ensure_debian_base_image(
     state_dir: Path,
     *,
@@ -608,6 +670,7 @@ def ensure_debian_base_image(
     progress_cb=None,
     cancel_check=None,
     return_source: bool = False,
+    resume_info_out: dict | None = None,
 ) -> Path | tuple[Path, str]:
     target_arch = arch or artifacts.active_guest_arch()
     artifact = artifacts.select_debian_image(target_arch)
@@ -621,189 +684,389 @@ def ensure_debian_base_image(
     if staged_file is not None:
         try:
             copied = artifacts.copy_staged_verified(staged_file, cdir, artifact)
+            if resume_info_out is not None:
+                resume_info_out['resumed'] = False
             return (copied, 'staged') if return_source else copied
         except artifacts.DebianArtifactError as exc:
             raise artifacts.DebianArtifactError('debian_digest_mismatch', str(exc)) from None
 
-    if target.is_file() and not pcompat.is_reparse_or_symlink(target):
-        if artifacts.verify_digest(artifact, target):
-            diag.record_download_event(
-                component='debian_image', stage='cache_hit', state_dir=state_dir,
-                mirror_key=mirror_key, artifact_key=artifact.key, url=artifact.url, url_route='debian_cloud_image',
-                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
-                expected_bytes=artifact.size_bytes, sha256_matched=True,
-            )
-            if callable(progress_cb):
-                algo_label = artifact.hash_algo.upper()
-                progress_cb('downloading_debian', 37, f'已命中本地缓存且 {algo_label} 校验通过的 Debian 13 ({target_arch.upper()}) 官方镜像')
-            return (target, 'cache') if return_source else target
+    part_path, meta_path, lock_path = artifacts.part_paths(cdir, artifact)
 
-    candidates = artifacts.debian_cloud_image_candidates(mirror_key, arch=target_arch)
-    failures: list[str] = []
-    arch_label = target_arch.upper()
-    algo_label = artifact.hash_algo.upper()
-    suffix = '.qcow2.part' if target_arch == 'amd64' else '.tar.xz.part'
-    for idx, (source_key, candidate) in enumerate(candidates):
-        has_fallback = idx + 1 < len(candidates)
-        if callable(cancel_check) and cancel_check():
-            diag.record_download_event(
-                component='debian_image', stage='cancelled', state_dir=state_dir,
-                mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
-                proxy_configured=proxy_port is not None, proxy_port=proxy_port, error_code='golden_build_cancelled',
-            )
-            raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
-        source_label = '官方源' if source_key == 'official' else artifacts.DEBIAN_MIRRORS[source_key].label
-        req_timeout = _OFFICIAL_CONNECT_TIMEOUT_SECONDS if source_key == 'official' else _MIRROR_CONNECT_TIMEOUT_SECONDS
-        fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix=suffix, dir=str(cdir))
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        t_cand = time.monotonic()
-        total = 0
-        resp_status = None
-        redir_count = 0
-        diag.record_download_event(
-            component='debian_image', stage='mirror_try', state_dir=state_dir,
-            mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
-            proxy_configured=proxy_port is not None, proxy_port=proxy_port, expected_bytes=candidate.size_bytes,
-        )
+    def _remove_part_and_meta() -> None:
+        _unlink_safe_no_symlink(part_path)
+        _unlink_safe_no_symlink(meta_path)
+
+    def _promote_verified_part(source_key_val: str, *, resumed: bool, http_status: int, redir_count: int, duration_ms: int) -> Path:
         try:
-            with artifacts.pinned_urlopen(candidate, timeout=req_timeout, proxy_port=proxy_port, cancel_check=cancel_check) as resp, tmp_path.open('wb') as out:
-                if callable(cancel_check) and cancel_check():
-                    raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
-                status = getattr(resp, 'status', 200)
-                resp_status = status if isinstance(status, int) else None
-                redir_count = getattr(resp, '_gvm_redirect_count', 0)
-                if status is not None and status != 200:
-                    raise artifacts.DebianArtifactError('debian_bad_response', f'镜像返回状态码 {status}')
-                final_url = resp.geturl() if callable(getattr(resp, 'geturl', None)) else None
-                if isinstance(final_url, str) and final_url:
-                    parsed_final = urllib.parse.urlparse(final_url)
-                    if parsed_final.scheme != 'https' or not artifacts._host_allowed(parsed_final.hostname or '', candidate.allowed_hosts):
-                        raise artifacts.DebianArtifactError('disallowed_redirect', '下载重定向到未授权地址，已拒绝')
-                headers = getattr(resp, 'headers', None)
-                cl_raw = headers.get('Content-Length') if headers is not None and callable(getattr(headers, 'get', None)) else None
-                if cl_raw is not None:
-                    try:
-                        cl_val = int(str(cl_raw).strip())
-                    except ValueError:
-                        raise artifacts.DebianArtifactError('debian_bad_response', '镜像返回的 Content-Length 无效') from None
-                    if cl_val != candidate.size_bytes:
-                        raise artifacts.DebianArtifactError('debian_bad_response', '镜像返回的体积与预期不一致')
-                h = hashlib.new(candidate.hash_algo)
-                now_init = time.monotonic()
-                last_report = now_init
-                last_total = 0
-                slow_since: float | None = None
-                slow_bytes = 0
-                read_fn = getattr(resp, 'read1', None)
-                if not callable(read_fn):
-                    read_fn = resp.read
-                while True:
-                    if callable(cancel_check) and cancel_check():
-                        raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
-                    chunk = read_fn(64 * 1024)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > candidate.size_bytes:
-                        raise artifacts.DebianArtifactError('debian_size_exceeded', 'Debian 镜像下载体积超出预期')
-                    h.update(chunk)
-                    try:
-                        out.write(chunk)
-                    except OSError as exc:
-                        raise artifacts.DebianArtifactError('debian_disk_write_failed', f'写入本地缓存盘失败（{exc.errno or type(exc).__name__}）') from None
-                    now = time.monotonic()
-                    if has_fallback:
-                        if slow_since is None:
-                            slow_since = now_init
-                        slow_bytes += len(chunk)
-                        elapsed_slow = now - slow_since
-                        if elapsed_slow >= _MIRROR_SLOW_WINDOW_SECONDS:
-                            if slow_bytes / elapsed_slow < _MIRROR_MIN_RATE_BYTES:
-                                raise artifacts.DebianArtifactError('debian_mirror_slow', f'{source_label}下载速率过低，切换回退源')
-                            slow_since = now
-                            slow_bytes = 0
-                    if callable(progress_cb) and (now - last_report >= 1.5 or total == candidate.size_bytes):
-                        fraction = min(1.0, total / candidate.size_bytes)
-                        pct = 26 + int(11 * fraction)
-                        speed = (total - last_total) / max(now - last_report, 0.001) / 1048576
-                        mib = total / (1024 * 1024)
-                        prefix = f'正在下载官方 Debian 13 {arch_label} 镜像' if source_key == 'official' else f'正在经 {source_label} 下载 Debian 13 {arch_label} 官方镜像（完成后校验 {algo_label}）'
-                        progress_cb('downloading_debian', pct, f'{prefix}（{fraction:.1%}，{mib:.1f} / {candidate.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
-                        last_report = now
-                        last_total = total
+            pcompat.harden_private_path(part_path, is_dir=False)
+            pcompat.safe_replace(part_path, target)
+            if pcompat.IS_WINDOWS:
+                pcompat.harden_private_path(target, is_dir=False)
+            registry.sync_directory(cdir)
+        except OSError as exc:
+            raise artifacts.DebianArtifactError('debian_disk_write_failed', f'保存 Debian 13 镜像缓存失败（{exc.errno or type(exc).__name__}）') from None
+        _unlink_safe_no_symlink(meta_path)
+        if resume_info_out is not None:
+            resume_info_out['resumed'] = resumed
+        diag.record_download_event(
+            component='debian_image', stage='success', state_dir=state_dir,
+            mirror_key=source_key_val, artifact_key=artifact.key, url=artifact.url, url_route='debian_cloud_image',
+            proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+            http_status=http_status, redirect_count=redir_count,
+            bytes_downloaded=artifact.size_bytes, expected_bytes=artifact.size_bytes,
+            duration_ms=duration_ms, sha256_matched=True,
+            debian_image_resumed=resumed,
+        )
+        return target
+
+    try:
+        lock_ctx = pcompat.file_lock(lock_path, blocking=False)
+    except Exception:
+        raise artifacts.DebianArtifactError('unsafe_partial_file', '下载锁初始化失败') from None
+
+    try:
+        with lock_ctx:
+            if target.is_file() and not pcompat.is_reparse_or_symlink(target):
+                if artifacts.verify_digest(artifact, target):
+                    if resume_info_out is not None:
+                        resume_info_out['resumed'] = False
+                    diag.record_download_event(
+                        component='debian_image', stage='cache_hit', state_dir=state_dir,
+                        mirror_key=mirror_key, artifact_key=artifact.key, url=artifact.url, url_route='debian_cloud_image',
+                        proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                        expected_bytes=artifact.size_bytes, sha256_matched=True,
+                        debian_image_resumed=False,
+                    )
+                    if callable(progress_cb):
+                        algo_label = artifact.hash_algo.upper()
+                        progress_cb('downloading_debian', 37, f'已命中本地缓存且 {algo_label} 校验通过的 Debian 13 ({target_arch.upper()}) 官方镜像')
+                    return (target, 'cache') if return_source else target
+
+            # Inspect existing .part BEFORE making network calls:
+            # exact-size .part is hashed directly and promoted if valid!
+            if part_path.exists() or pcompat.is_reparse_or_symlink(part_path):
+                fd_chk, st_chk = artifacts.open_verified_part_fd(part_path)
                 try:
-                    out.flush()
-                    os.fsync(out.fileno())
+                    if st_chk.st_size > artifact.size_bytes:
+                        os.close(fd_chk)
+                        fd_chk = -1
+                        _remove_part_and_meta()
+                    elif st_chk.st_size == artifact.size_bytes:
+                        try:
+                            got_dig, got_sz = artifacts.hash_open_fd(fd_chk, artifact.size_bytes, artifact.hash_algo)
+                        finally:
+                            os.close(fd_chk)
+                            fd_chk = -1
+                        if got_sz == artifact.size_bytes and got_dig == artifact.digest:
+                            _promote_verified_part('cache', resumed=True, http_status=200, redir_count=0, duration_ms=0)
+                            if callable(progress_cb):
+                                algo_label = artifact.hash_algo.upper()
+                                progress_cb('downloading_debian', 37, f'已从断点文件校验并恢复 Debian 13 ({target_arch.upper()}) 官方镜像（{algo_label} 通过）')
+                            return (target, 'cache') if return_source else target
+                        _remove_part_and_meta()
+                finally:
+                    if fd_chk >= 0:
+                        os.close(fd_chk)
+
+            def _prepare_resume_offset() -> int:
+                if not part_path.exists() and not pcompat.is_reparse_or_symlink(part_path):
+                    return 0
+                fd_r, st_r = artifacts.open_verified_part_fd(part_path)
+                try:
+                    if st_r.st_size > artifact.size_bytes or st_r.st_size == artifact.size_bytes:
+                        os.close(fd_r)
+                        fd_r = -1
+                        _remove_part_and_meta()
+                        return 0
+                    if st_r.st_size == 0:
+                        return 0
+                    meta = artifacts.read_part_meta(meta_path, artifact)
+                    if meta is None:
+                        os.ftruncate(fd_r, 0)
+                        os.fsync(fd_r)
+                        artifacts.write_part_meta(meta_path, artifact, 0)
+                        return 0
+                    offset_val = min(st_r.st_size, meta['verified_offset'])
+                    if offset_val < st_r.st_size:
+                        os.ftruncate(fd_r, offset_val)
+                        os.fsync(fd_r)
+                    if offset_val != meta['verified_offset']:
+                        artifacts.write_part_meta(meta_path, artifact, offset_val)
+                    return offset_val
                 except OSError as exc:
-                    raise artifacts.DebianArtifactError('debian_disk_write_failed', f'刷盘保存本地缓存失败（{exc.errno or type(exc).__name__}）') from None
-            if total < candidate.size_bytes:
-                raise artifacts.DebianArtifactError('debian_short_read', 'Debian 13 镜像下载不完整（连接提前中断）')
-            if total != candidate.size_bytes or h.hexdigest() != candidate.digest:
-                raise artifacts.DebianArtifactError('debian_digest_mismatch', 'Debian 13 官方镜像校验和不匹配')
-            try:
-                pcompat.harden_private_path(tmp_path, is_dir=False)
-                os.replace(str(tmp_path), str(target))
-                if pcompat.IS_WINDOWS:
-                    pcompat.harden_private_path(target, is_dir=False)
-            except OSError as exc:
-                raise artifacts.DebianArtifactError('debian_disk_write_failed', f'保存 Debian 13 镜像缓存失败（{exc.errno or type(exc).__name__}）') from None
-            diag.record_download_event(
-                component='debian_image', stage='success', state_dir=state_dir,
-                mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
-                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
-                http_status=resp_status or 200, redirect_count=redir_count,
-                bytes_downloaded=total, expected_bytes=candidate.size_bytes,
-                duration_ms=int((time.monotonic() - t_cand) * 1000), sha256_matched=True,
-            )
-            return (target, source_key) if return_source else target
-        except artifacts.DebianArtifactError as exc:
-            st_kind = 'cancelled' if exc.code == 'golden_build_cancelled' else (
-                'mirror_fallback' if (exc.code in _FALLBACK_ARTIFACT_ERROR_CODES and has_fallback) else 'error'
-            )
-            diag.record_download_event(
-                component='debian_image', stage=st_kind, state_dir=state_dir,
-                mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
-                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
-                http_status=resp_status, redirect_count=redir_count,
-                error_code=exc.code, exc=exc, bytes_downloaded=total, expected_bytes=candidate.size_bytes,
-                duration_ms=int((time.monotonic() - t_cand) * 1000),
-                sha256_matched=False if exc.code == 'debian_digest_mismatch' else None,
-            )
-            if exc.code not in _FALLBACK_ARTIFACT_ERROR_CODES or not has_fallback:
-                if len(candidates) > 1 and exc.code in _FALLBACK_ARTIFACT_ERROR_CODES:
-                    failures.append(f'{source_key}:{_short_download_error(exc)}')
-                    raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）') from None
-                raise
-            failures.append(f'{source_key}:{_short_download_error(exc)}')
-            if callable(progress_cb):
-                progress_cb('downloading_debian', 26, f'{source_label}下载失败（{_short_download_error(exc)}），改用官方源下载…')
-        except (OSError, http.client.HTTPException) as exc:
-            diag.record_download_event(
-                component='debian_image', stage='mirror_fallback' if has_fallback else 'error', state_dir=state_dir,
-                mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
-                proxy_configured=proxy_port is not None, proxy_port=proxy_port,
-                http_status=getattr(exc, 'code', None) if isinstance(getattr(exc, 'code', None), int) else resp_status,
-                redirect_count=redir_count,
-                error_code=_short_download_error(exc).lower(), exc=exc,
-                bytes_downloaded=total, expected_bytes=candidate.size_bytes,
-                duration_ms=int((time.monotonic() - t_cand) * 1000),
-            )
-            reason = _short_download_error(exc)
-            failures.append(f'{source_key}:{reason}')
-            if not has_fallback:
-                if len(candidates) == 1:
-                    raise
-                raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）') from None
-            if callable(progress_cb):
-                progress_cb('downloading_debian', 26, f'{source_label}下载失败（{reason}），改用官方源下载…')
-        finally:
-            if tmp_path.exists():
+                    raise artifacts.DebianArtifactError('debian_disk_write_failed', f'准备断点缓存失败（{exc.errno or type(exc).__name__}）') from None
+                finally:
+                    if fd_r >= 0:
+                        os.close(fd_r)
+
+            candidates = artifacts.debian_cloud_image_candidates(mirror_key, arch=target_arch)
+            failures: list[str] = []
+            arch_label = target_arch.upper()
+            algo_label = artifact.hash_algo.upper()
+            for idx, (source_key, candidate) in enumerate(candidates):
+                has_fallback = idx + 1 < len(candidates)
+                if callable(cancel_check) and cancel_check():
+                    diag.record_download_event(
+                        component='debian_image', stage='cancelled', state_dir=state_dir,
+                        mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
+                        proxy_configured=proxy_port is not None, proxy_port=proxy_port, error_code='golden_build_cancelled',
+                    )
+                    raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
+                source_label = '官方源' if source_key == 'official' else artifacts.DEBIAN_MIRRORS[source_key].label
+                req_timeout = _OFFICIAL_CONNECT_TIMEOUT_SECONDS if source_key == 'official' else _MIRROR_CONNECT_TIMEOUT_SECONDS
+                t_cand = time.monotonic()
+                written = 0
+                resp_status = None
+                redir_count = 0
+                resumed_this = False
+                diag.record_download_event(
+                    component='debian_image', stage='mirror_try', state_dir=state_dir,
+                    mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
+                    proxy_configured=proxy_port is not None, proxy_port=proxy_port, expected_bytes=candidate.size_bytes,
+                )
                 try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-    raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）')
+                    force_fresh = False
+                    for attempt in range(2):
+                        if callable(cancel_check) and cancel_check():
+                            raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
+                        offset = 0 if force_fresh else _prepare_resume_offset()
+                        extra_headers = {'Range': f'bytes={offset}-'} if offset > 0 else None
+                        open_kwargs: dict[str, object] = {
+                            'timeout': req_timeout,
+                            'proxy_port': proxy_port,
+                            'cancel_check': cancel_check,
+                        }
+                        if extra_headers is not None:
+                            open_kwargs['extra_headers'] = extra_headers
+                        try:
+                            resp_ctx = artifacts.pinned_urlopen(candidate, **open_kwargs)
+                        except urllib.error.HTTPError as http_exc:
+                            if http_exc.code == 416 and offset > 0 and attempt == 0:
+                                _remove_part_and_meta()
+                                force_fresh = True
+                                continue
+                            raise
+
+                        with resp_ctx as resp:
+                            if callable(cancel_check) and cancel_check():
+                                raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
+                            status = getattr(resp, 'status', 200)
+                            if status is None:
+                                status = 200
+                            resp_status = status if isinstance(status, int) else None
+                            redir_count = getattr(resp, '_gvm_redirect_count', 0)
+                            final_url = resp.geturl() if callable(getattr(resp, 'geturl', None)) else None
+                            if isinstance(final_url, str) and final_url:
+                                parsed_final = urllib.parse.urlparse(final_url)
+                                if parsed_final.scheme != 'https' or not artifacts._host_allowed(parsed_final.hostname or '', candidate.allowed_hosts):
+                                    raise artifacts.DebianArtifactError('disallowed_redirect', '下载重定向到未授权地址，已拒绝')
+                            headers = getattr(resp, 'headers', None)
+                            if offset == 0:
+                                if status == 206:
+                                    raise artifacts.DebianArtifactError('debian_bad_response', '未请求续传却收到 HTTP 206 响应，已拒绝')
+                                if status != 200:
+                                    raise artifacts.DebianArtifactError('debian_bad_response', f'镜像返回状态码 {status}')
+                                artifacts.validate_identity_encoding(headers)
+                                artifacts.validate_not_multipart(headers)
+                                artifacts.validate_content_length(headers, expected_length=candidate.size_bytes)
+                                write_offset = 0
+                                resumed_this = False
+                            else:
+                                if status == 206:
+                                    artifacts.validate_identity_encoding(headers)
+                                    artifacts.validate_not_multipart(headers)
+                                    artifacts.validate_content_range(
+                                        headers,
+                                        expected_offset=offset,
+                                        expected_total=candidate.size_bytes,
+                                    )
+                                    artifacts.validate_content_length(headers, expected_length=candidate.size_bytes - offset)
+                                    write_offset = offset
+                                    resumed_this = True
+                                elif status == 200:
+                                    artifacts.validate_identity_encoding(headers)
+                                    artifacts.validate_not_multipart(headers)
+                                    artifacts.validate_content_length(headers, expected_length=candidate.size_bytes)
+                                    write_offset = 0
+                                    resumed_this = False
+                                else:
+                                    raise artifacts.DebianArtifactError('debian_bad_response', f'镜像返回状态码 {status}')
+
+                            fd, open_st = artifacts.open_verified_part_fd(part_path)
+                            delete_part_on_error = False
+                            checkpoint_on_error = False
+                            written = write_offset
+                            got_digest = ''
+                            got_size = 0
+                            try:
+                                if write_offset == 0:
+                                    try:
+                                        os.lseek(fd, 0, os.SEEK_SET)
+                                        os.ftruncate(fd, 0)
+                                        os.fsync(fd)
+                                        artifacts.write_part_meta(meta_path, candidate, 0)
+                                    except OSError as exc:
+                                        delete_part_on_error = True
+                                        raise artifacts.DebianArtifactError('debian_disk_write_failed', f'初始化本地缓存盘失败（{exc.errno or type(exc).__name__}）') from None
+                                else:
+                                    if open_st.st_size != write_offset:
+                                        delete_part_on_error = True
+                                        raise artifacts.DebianArtifactError('debian_partial_changed', '下载断点文件在打开期间发生变化')
+                                    os.lseek(fd, write_offset, os.SEEK_SET)
+
+                                checkpoint_on_error = True
+                                now_init = time.monotonic()
+                                last_report = now_init
+                                last_total = written
+                                slow_since: float | None = None
+                                slow_bytes = 0
+                                since_fsync = 0
+                                read_fn = getattr(resp, 'read1', None)
+                                if not callable(read_fn):
+                                    read_fn = resp.read
+                                while True:
+                                    if callable(cancel_check) and cancel_check():
+                                        raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
+                                    chunk = read_fn(64 * 1024)
+                                    if not chunk:
+                                        break
+                                    if written + len(chunk) > candidate.size_bytes:
+                                        delete_part_on_error = True
+                                        raise artifacts.DebianArtifactError('debian_size_exceeded', 'Debian 镜像下载体积超出预期')
+                                    if os.fstat(fd).st_size != written:
+                                        delete_part_on_error = True
+                                        raise artifacts.DebianArtifactError('debian_partial_changed', '下载断点文件在写入期间被外部修改')
+                                    try:
+                                        _write_all_fd(fd, chunk)
+                                    except OSError as exc:
+                                        delete_part_on_error = True
+                                        raise artifacts.DebianArtifactError('debian_disk_write_failed', f'写入本地缓存盘失败（{exc.errno or type(exc).__name__}）') from None
+                                    written += len(chunk)
+                                    since_fsync += len(chunk)
+                                    if since_fsync >= _PART_FSYNC_INTERVAL_BYTES:
+                                        try:
+                                            os.fsync(fd)
+                                            artifacts.write_part_meta(meta_path, candidate, written)
+                                        except OSError as exc:
+                                            delete_part_on_error = True
+                                            raise artifacts.DebianArtifactError('debian_disk_write_failed', f'刷盘保存断点缓存失败（{exc.errno or type(exc).__name__}）') from None
+                                        since_fsync = 0
+                                    now = time.monotonic()
+                                    if has_fallback:
+                                        if slow_since is None:
+                                            slow_since = now_init
+                                        slow_bytes += len(chunk)
+                                        elapsed_slow = now - slow_since
+                                        if elapsed_slow >= _MIRROR_SLOW_WINDOW_SECONDS:
+                                            if slow_bytes / elapsed_slow < _MIRROR_MIN_RATE_BYTES:
+                                                raise artifacts.DebianArtifactError('debian_mirror_slow', f'{source_label}下载速率过低，切换回退源')
+                                            slow_since = now
+                                            slow_bytes = 0
+                                    if callable(progress_cb) and (now - last_report >= 1.5 or written == candidate.size_bytes):
+                                        fraction = min(1.0, written / candidate.size_bytes)
+                                        pct = 26 + int(11 * fraction)
+                                        speed = (written - last_total) / max(now - last_report, 0.001) / 1048576
+                                        mib = written / (1024 * 1024)
+                                        resume_tag = '（断点续传）' if resumed_this else ''
+                                        prefix = f'正在下载官方 Debian 13 {arch_label} 镜像{resume_tag}' if source_key == 'official' else f'正在经 {source_label} 下载 Debian 13 {arch_label} 官方镜像{resume_tag}（完成后校验 {algo_label}）'
+                                        progress_cb('downloading_debian', pct, f'{prefix}（{fraction:.1%}，{mib:.1f} / {candidate.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
+                                        last_report = now
+                                        last_total = written
+                                try:
+                                    os.fsync(fd)
+                                except OSError as exc:
+                                    delete_part_on_error = True
+                                    raise artifacts.DebianArtifactError('debian_disk_write_failed', f'刷盘保存本地缓存失败（{exc.errno or type(exc).__name__}）') from None
+                                if written < candidate.size_bytes:
+                                    try:
+                                        artifacts.write_part_meta(meta_path, candidate, written)
+                                    except OSError:
+                                        pass
+                                    checkpoint_on_error = False
+                                    raise artifacts.DebianArtifactError('debian_short_read', 'Debian 13 镜像下载不完整（连接提前中断）')
+                                got_digest, got_size = artifacts.hash_open_fd(fd, candidate.size_bytes, candidate.hash_algo)
+                                checkpoint_on_error = False
+                            except BaseException:
+                                if checkpoint_on_error and not delete_part_on_error and written > 0:
+                                    try:
+                                        os.fsync(fd)
+                                        artifacts.write_part_meta(meta_path, candidate, written)
+                                    except OSError:
+                                        delete_part_on_error = True
+                                os.close(fd)
+                                if delete_part_on_error:
+                                    _remove_part_and_meta()
+                                raise
+                            else:
+                                os.close(fd)
+
+                        if got_size != candidate.size_bytes or got_digest != candidate.digest:
+                            _remove_part_and_meta()
+                            if resumed_this and attempt == 0:
+                                # R2-3 polluted prefix self-healing: retry once from 0 on current candidate
+                                force_fresh = True
+                                continue
+                            raise artifacts.DebianArtifactError('debian_digest_mismatch', 'Debian 13 官方镜像校验和不匹配')
+
+                        _promote_verified_part(
+                            source_key,
+                            resumed=resumed_this,
+                            http_status=resp_status or (206 if resumed_this else 200),
+                            redir_count=redir_count,
+                            duration_ms=int((time.monotonic() - t_cand) * 1000),
+                        )
+                        return (target, source_key) if return_source else target
+                except artifacts.DebianArtifactError as exc:
+                    if exc.code in _DELETE_PART_ERROR_CODES:
+                        _remove_part_and_meta()
+                    st_kind = 'cancelled' if exc.code == 'golden_build_cancelled' else (
+                        'mirror_fallback' if (exc.code in _FALLBACK_ARTIFACT_ERROR_CODES and has_fallback) else 'error'
+                    )
+                    diag.record_download_event(
+                        component='debian_image', stage=st_kind, state_dir=state_dir,
+                        mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
+                        proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                        http_status=resp_status, redirect_count=redir_count,
+                        error_code=exc.code, exc=exc, bytes_downloaded=written, expected_bytes=candidate.size_bytes,
+                        duration_ms=int((time.monotonic() - t_cand) * 1000),
+                        sha256_matched=False if exc.code == 'debian_digest_mismatch' else None,
+                        debian_image_resumed=resumed_this,
+                    )
+                    if exc.code not in _FALLBACK_ARTIFACT_ERROR_CODES or not has_fallback:
+                        if len(candidates) > 1 and exc.code in _FALLBACK_ARTIFACT_ERROR_CODES:
+                            failures.append(f'{source_key}:{_short_download_error(exc)}')
+                            raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）') from None
+                        raise
+                    failures.append(f'{source_key}:{_short_download_error(exc)}')
+                    if callable(progress_cb):
+                        progress_cb('downloading_debian', 26, f'{source_label}下载失败（{_short_download_error(exc)}），改用官方源下载…')
+                except (OSError, http.client.HTTPException) as exc:
+                    diag.record_download_event(
+                        component='debian_image', stage='mirror_fallback' if has_fallback else 'error', state_dir=state_dir,
+                        mirror_key=source_key, artifact_key=candidate.key, url=candidate.url, url_route='debian_cloud_image',
+                        proxy_configured=proxy_port is not None, proxy_port=proxy_port,
+                        http_status=getattr(exc, 'code', None) if isinstance(getattr(exc, 'code', None), int) else resp_status,
+                        redirect_count=redir_count,
+                        error_code=_short_download_error(exc).lower(), exc=exc,
+                        bytes_downloaded=written, expected_bytes=candidate.size_bytes,
+                        duration_ms=int((time.monotonic() - t_cand) * 1000),
+                        debian_image_resumed=resumed_this,
+                    )
+                    reason = _short_download_error(exc)
+                    failures.append(f'{source_key}:{reason}')
+                    if not has_fallback:
+                        if len(candidates) == 1:
+                            raise
+                        raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）') from None
+                    if callable(progress_cb):
+                        progress_cb('downloading_debian', 26, f'{source_label}下载失败（{reason}），改用官方源下载…')
+            raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）')
+    except BlockingIOError:
+        raise artifacts.DebianArtifactError('build_in_progress', '已有 Debian 13 镜像下载任务正在执行') from None
+    except (ValueError, PermissionError) as exc:
+        if isinstance(exc, artifacts.DebianArtifactError):
+            raise
+        raise artifacts.DebianArtifactError('unsafe_partial_file', '下载缓存锁权限或路径异常') from None
 
 
 def ensure_debian_base_tar(
@@ -815,6 +1078,7 @@ def ensure_debian_base_tar(
     progress_cb=None,
     cancel_check=None,
     return_source: bool = False,
+    resume_info_out: dict | None = None,
 ) -> Path | tuple[Path, str]:
     return ensure_debian_base_image(
         state_dir,
@@ -825,12 +1089,494 @@ def ensure_debian_base_tar(
         progress_cb=progress_cb,
         cancel_check=cancel_check,
         return_source=return_source,
+        resume_info_out=resume_info_out,
     )
+
+
+def _macos_apt_cache_dir(state_dir: Path) -> Path:
+    return artifacts.cache_dir(state_dir) / _APT_CACHE_ARM64_DIR_NAME
+
+
+def _scan_macos_apt_cache_dir(
+    apt_dir: Path,
+    *,
+    max_bytes: int,
+    allow_tmp_files: bool = False,
+) -> tuple[bool, int, int]:
+    """Scan apt-archives-arm64 without following symlinks or opening files.
+
+    Returns (ok, entry_count, total_bytes).
+    """
+    if pcompat.is_reparse_or_symlink(apt_dir):
+        return False, 0, 0
+    try:
+        st = apt_dir.lstat()
+    except OSError:
+        return False, 0, 0
+    if not stat.S_ISDIR(st.st_mode):
+        return False, 0, 0
+    if not pcompat.IS_WINDOWS and st.st_uid != os.getuid():
+        return False, 0, 0
+    count = 0
+    total = 0
+    try:
+        with os.scandir(apt_dir) as it:
+            for entry in it:
+                count += 1
+                if count > _APT_CACHE_MACOS_MAX_ENTRIES:
+                    return False, count, total
+                if entry.is_symlink():
+                    return False, count, total
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    return False, count, total
+                if stat.S_ISDIR(est.st_mode) or not stat.S_ISREG(est.st_mode) or est.st_nlink != 1:
+                    return False, count, total
+                name = entry.name
+                if allow_tmp_files and name.startswith('.tmp.'):
+                    base_name = name[len('.tmp.'):]
+                    if _APT_DEB_FILENAME_RE.fullmatch(base_name) is None:
+                        return False, count, total
+                elif _APT_DEB_FILENAME_RE.fullmatch(name) is None:
+                    return False, count, total
+                total += est.st_size
+                if total > max_bytes:
+                    return False, count, total
+    except OSError:
+        return False, count, total
+    return True, count, total
+
+
+def _recreate_macos_apt_cache_dir(apt_dir: Path) -> Path:
+    artifacts.safe_rmtree_nofollow(apt_dir)
+    apt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    pcompat.harden_private_path(apt_dir, is_dir=True)
+    return apt_dir
+
+
+def _prepare_macos_apt_cache_dir(state_dir: Path) -> Path:
+    """Validate or cleanly rebuild STATE_DIR/debian/cache/apt-archives-arm64/ before build."""
+    cdir = artifacts.cache_dir(state_dir)
+    registry.private_dir(artifacts.debian_root(state_dir))
+    registry.private_dir(cdir)
+    apt_dir = _macos_apt_cache_dir(state_dir)
+    if not apt_dir.exists() and not pcompat.is_reparse_or_symlink(apt_dir):
+        apt_dir.mkdir(mode=0o700)
+        pcompat.harden_private_path(apt_dir, is_dir=True)
+        return apt_dir
+    ok, _cnt, _tot = _scan_macos_apt_cache_dir(
+        apt_dir,
+        max_bytes=_APT_CACHE_MACOS_PREBUILD_MAX_BYTES,
+        allow_tmp_files=False,
+    )
+    if not ok:
+        return _recreate_macos_apt_cache_dir(apt_dir)
+    pcompat.harden_private_path(apt_dir, is_dir=True)
+    return apt_dir
+
+
+def _check_macos_apt_cache_live(apt_dir: Path) -> None:
+    """1s poll guard during macOS builder VM run: abort immediately on subdirs/symlinks/>2 GiB."""
+    ok, _cnt, _tot = _scan_macos_apt_cache_dir(
+        apt_dir,
+        max_bytes=_APT_CACHE_MACOS_LIVE_MAX_BYTES,
+        allow_tmp_files=True,
+    )
+    if not ok:
+        raise artifacts.DebianArtifactError(
+            'apt_cache_quota_exceeded',
+            '构建期间 APT 缓存目录超出容量配额或出现非法条目，已中止构建',
+        )
+
+
+def _postbuild_prune_macos_apt_cache(apt_dir: Path) -> None:
+    """Post-build cleanup: wipe and recreate if any non-.deb, subdir, symlink, or >1.5 GiB remains."""
+    if not apt_dir.exists() and not pcompat.is_reparse_or_symlink(apt_dir):
+        return
+    ok, _cnt, _tot = _scan_macos_apt_cache_dir(
+        apt_dir,
+        max_bytes=_APT_CACHE_MACOS_PREBUILD_MAX_BYTES,
+        allow_tmp_files=False,
+    )
+    if not ok:
+        _recreate_macos_apt_cache_dir(apt_dir)
+
+
+def _parse_apt_cache_stats_text(raw: str) -> tuple[int, int, bool] | None:
+    m = _APT_CACHE_STATS_RE.fullmatch((raw or '').strip())
+    if m is None:
+        return None
+    return int(m.group(1)), int(m.group(2)), (m.group(3) == '1')
+
+
+def _read_macos_apt_cache_stats(gvm_out: Path) -> tuple[int, int, bool] | None:
+    return _parse_apt_cache_stats_text(_guest_marker(gvm_out / 'apt-cache-stats.txt'))
+
+
+def _windows_apt_cache_paths(state_dir: Path) -> tuple[Path, Path]:
+    cdir = artifacts.cache_dir(state_dir)
+    return cdir / _APT_CACHE_AMD64_QCOW2_NAME, cdir / _APT_CACHE_AMD64_DIRTY_NAME
+
+
+def _verify_windows_apt_cache_qcow2(qcow2_path: Path, *, qemu_img: Path, state_dir: Path) -> bool:
+    """Fail-closed 3-step verification of apt-cache-amd64.qcow2 (R2-7 order):
+
+    1. Regular single-link owned file (non-symlink/reparse).
+    2. `qemu-img info -f qcow2 --output=json`: format=='qcow2', virtual-size==4 GiB, not encrypted.
+    3. `debian_launcher._verify_vm_qcow2_backing_chain(..., expected_backing_generation=None)` + `qemu-img check -f qcow2`.
+    """
+    if pcompat.is_reparse_or_symlink(qcow2_path):
+        return False
+    try:
+        st = qcow2_path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return False
+    if pcompat.IS_WINDOWS:
+        if not pcompat.verify_windows_owner(qcow2_path, is_dir=False):
+            return False
+    elif st.st_uid != os.getuid():
+        return False
+
+    info_res = subprocess.run(
+        [str(qemu_img), 'info', '-f', 'qcow2', '--output=json', str(qcow2_path)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False,
+        env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+    )
+    if info_res.returncode != 0:
+        return False
+    try:
+        info = json.loads(info_res.stdout)
+    except ValueError:
+        return False
+    if not isinstance(info, dict):
+        return False
+    if info.get('format') != 'qcow2':
+        return False
+    if info.get('virtual-size') != _APT_CACHE_QCOW2_BYTES:
+        return False
+    if info.get('encrypted'):
+        return False
+
+    try:
+        debian_launcher._verify_vm_qcow2_backing_chain(
+            qcow2_path,
+            qemu_img_bin=qemu_img,
+            state_dir=state_dir,
+            expected_backing_generation=None,
+        )
+    except (debian_launcher.LauncherError, ValueError, OSError):
+        return False
+
+    chk_res = subprocess.run(
+        [str(qemu_img), 'check', '-f', 'qcow2', str(qcow2_path)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
+        env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+    )
+    return chk_res.returncode == 0
+
+
+def _prepare_windows_apt_cache_disk(state_dir: Path, *, qemu_img: Path) -> Path | None:
+    """Ensure a clean, verified 4 GiB sparse qcow2 APT cache disk for Windows builds.
+
+    If `.dirty` exists from a previous unclean/failed build, or any verification gate fails,
+    discards and recreates a fresh empty 4 GiB qcow2 disk. Returns None if creation fails
+    so the build gracefully falls back to uncached mode.
+    """
+    cdir = artifacts.cache_dir(state_dir)
+    registry.private_dir(artifacts.debian_root(state_dir))
+    registry.private_dir(cdir)
+    qcow2_path, dirty_path = _windows_apt_cache_paths(state_dir)
+
+    if pcompat.is_reparse_or_symlink(qcow2_path) or pcompat.is_reparse_or_symlink(dirty_path):
+        raise artifacts.DebianArtifactError('unsafe_cache_file', '构建缓存盘路径为符号链接，已拒绝')
+
+    def _recreate() -> Path | None:
+        _unlink_safe_no_symlink(qcow2_path)
+        _unlink_safe_no_symlink(dirty_path)
+        res = subprocess.run(
+            [str(qemu_img), 'create', '-f', 'qcow2', str(qcow2_path), str(_APT_CACHE_QCOW2_BYTES)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
+            env=pcompat.clean_subprocess_env(), **pcompat.popen_hidden_kwargs(),
+        )
+        if res.returncode != 0:
+            _unlink_safe_no_symlink(qcow2_path)
+            return None
+        try:
+            pcompat.harden_private_path(qcow2_path, is_dir=False)
+        except OSError:
+            _unlink_safe_no_symlink(qcow2_path)
+            return None
+        if not _verify_windows_apt_cache_qcow2(qcow2_path, qemu_img=qemu_img, state_dir=state_dir):
+            _unlink_safe_no_symlink(qcow2_path)
+            return None
+        return qcow2_path
+
+    if dirty_path.exists():
+        return _recreate()
+    if qcow2_path.exists():
+        if _verify_windows_apt_cache_qcow2(qcow2_path, qemu_img=qemu_img, state_dir=state_dir):
+            return qcow2_path
+        return _recreate()
+    return _recreate()
+
+
+def _parse_serial_apt_cache_stats(serial_path: Path, expected_nonce: str) -> tuple[int, int, bool] | None:
+    """Parse nonce-authenticated GVM_APTCACHE <nonce> <hits> <rejected> <fallback> from serial log."""
+    if not serial_path.is_file() or not expected_nonce:
+        return None
+    pat = re.compile(
+        rf'(?:^|\s)GVM_APTCACHE\s+{re.escape(expected_nonce)}\s+([0-9]{{1,6}})\s+([0-9]{{1,6}})\s+([01])(?:\s|$)'
+    )
+    found: tuple[int, int, bool] | None = None
+    try:
+        with serial_path.open('r', encoding='utf-8', errors='replace') as fin:
+            for raw in fin:
+                m = pat.search(raw)
+                if m:
+                    found = (int(m.group(1)), int(m.group(2)), m.group(3) == '1')
+    except OSError:
+        return None
+    return found
 
 
 def _build_ok_token(build_nonce: str) -> str:
     """Compute the expected runtime BUILD_OK token so raw script echoes cannot forge success."""
     return hashlib.sha256(f'{build_nonce}:BUILD_OK'.encode('ascii')).hexdigest()
+
+
+def _build_apt_cache_shell_functions(
+    guest_arch: str,
+    *,
+    use_serial_markers: bool,
+    expected_qcow2_bytes: int = _APT_CACHE_QCOW2_BYTES,
+) -> str:
+    """Return guest-side zero-trust APT .deb cache shell functions (PLAN_004 v2.1).
+
+    The persistent host cache is NEVER used directly as Dir::Cache::archives.
+    It is mounted nodev,nosuid,noexec and treated as an untrusted staging area:
+    only files matching signed `apt-get install --print-uris` (filename, size, SHA256)
+    are copied to root 0700 local staging, verified with sha256sum on the local copy,
+    and atomically moved into /var/cache/apt/archives/.
+    """
+    if guest_arch not in ('arm64', 'amd64'):
+        raise artifacts.DebianArtifactError('invalid_arch', f'不支持的构建架构：{guest_arch}')
+    if use_serial_markers:
+        mount_impl = f"""gvm_mount_apt_cache() {{
+  APT_CACHE_MOUNTED=0
+  local _dev_link="${{GVM_APT_CACHE_DEV_LINK:-/dev/disk/by-id/virtio-GVMAPTCACHE}}"
+  [ -L "$_dev_link" ] || return 0
+  [ -b "$_dev_link" ] || return 0
+  local _dev
+  _dev="$(readlink -f "$_dev_link" 2>/dev/null || true)"
+  [ -n "$_dev" ] && [ -b "$_dev" ] || return 0
+  local _root_src _root_pk _dev_name _dev_type _child_cnt _dev_bytes _mnt_check
+  _root_src="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+  _root_pk="$(lsblk -no PKNAME "$_root_src" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  _dev_name="$(basename "$_dev" 2>/dev/null || true)"
+  _dev_type="$(lsblk -dn -o TYPE "$_dev" 2>/dev/null | tr -d '[:space:]' || true)"
+  _child_cnt="$(lsblk -rn -o NAME "$_dev" 2>/dev/null | wc -l | tr -d '[:space:]' || true)"
+  _dev_bytes="$(blockdev --getsize64 "$_dev" 2>/dev/null | tr -d '[:space:]' || true)"
+  _mnt_check="$(findmnt -rn -S "$_dev" 2>/dev/null || true)"
+  [ "$_dev_type" = "disk" ] || return 0
+  [ "$_child_cnt" = "1" ] || return 0
+  [ "$_dev_bytes" = "{int(expected_qcow2_bytes)}" ] || return 0
+  [ "$_dev" != "$_root_src" ] || return 0
+  if [ -n "$_root_pk" ] && [ "$_dev_name" = "$_root_pk" ]; then
+    return 0
+  fi
+  [ -z "$_mnt_check" ] || return 0
+  local _blkid_out="" _blkid_rc=0
+  _blkid_out="$(blkid -p -o export "$_dev" 2>/dev/null)" || _blkid_rc=$?
+  if [ "$_blkid_rc" -eq 2 ] && [ -z "$_blkid_out" ]; then
+    # Fresh empty cache disk: format WITHOUT -F
+    if mkfs.ext4 -L GVM_APTCACHE -m 0 "$_dev" >/dev/null 2>&1; then
+      mkdir -p "$APT_CACHE_MNT"
+      if mount -t ext4 -o nodev,nosuid,noexec,discard "$_dev" "$APT_CACHE_MNT" 2>/dev/null; then
+        APT_CACHE_MOUNTED=1
+      fi
+    fi
+  elif [ "$_blkid_rc" -eq 0 ]; then
+    local _fs_type _fs_label _pt_type _fsck_rc=0
+    _fs_type="$(printf '%s\\n' "$_blkid_out" | awk -F= '$1=="TYPE"{{print $2; exit}}')"
+    _fs_label="$(printf '%s\\n' "$_blkid_out" | awk -F= '$1=="LABEL"{{print $2; exit}}')"
+    _pt_type="$(printf '%s\\n' "$_blkid_out" | awk -F= '$1=="PTTYPE"{{print $2; exit}}')"
+    if [ -z "$_pt_type" ] && [ "$_fs_type" = "ext4" ] && [ "$_fs_label" = "GVM_APTCACHE" ]; then
+      e2fsck -p "$_dev" >/dev/null 2>&1 || _fsck_rc=$?
+      if [ "$_fsck_rc" -ge 4 ]; then
+        mkfs.ext4 -F -L GVM_APTCACHE -m 0 "$_dev" >/dev/null 2>&1 || return 0
+      fi
+      mkdir -p "$APT_CACHE_MNT"
+      if mount -t ext4 -o nodev,nosuid,noexec,discard "$_dev" "$APT_CACHE_MNT" 2>/dev/null; then
+        APT_CACHE_MOUNTED=1
+      fi
+    fi
+  fi
+  return 0
+}}"""
+    else:
+        mount_impl = """gvm_mount_apt_cache() {
+  APT_CACHE_MOUNTED=0
+  mkdir -p "$APT_CACHE_MNT"
+  if mount -t virtiofs -o nodev,nosuid,noexec gvm-apt-cache "$APT_CACHE_MNT" 2>/dev/null; then
+    APT_CACHE_MOUNTED=1
+  fi
+  return 0
+}"""
+    return f"""GVM_GUEST_ARCH="{guest_arch}"
+APT_CACHE_MNT="${{GVM_APT_CACHE_MNT:-/mnt/gvm-apt-cache}}"
+APT_ARCHIVES_DIR="${{GVM_APT_ARCHIVES_DIR:-/var/cache/apt/archives}}"
+APT_STAGE_DIR="${{GVM_APT_STAGE_DIR:-/var/cache/apt/gvm-stage}}"
+APT_CACHE_MOUNTED=0
+APT_CACHE_HITS=0
+APT_CACHE_REJECTED=0
+APT_CACHE_FALLBACK=0
+APT_CACHE_STATS_EMITTED=0
+
+{mount_impl}
+
+gvm_emit_apt_cache_stats_once() {{
+  if [ "$APT_CACHE_STATS_EMITTED" -eq 0 ]; then
+    APT_CACHE_STATS_EMITTED=1
+    emit_apt_cache_stats "$APT_CACHE_HITS" "$APT_CACHE_REJECTED" "$APT_CACHE_FALLBACK"
+  fi
+}}
+
+gvm_unmount_apt_cache() {{
+  gvm_emit_apt_cache_stats_once
+  if [ "$APT_CACHE_MOUNTED" -eq 1 ]; then
+    sync 2>/dev/null || true
+    umount "$APT_CACHE_MNT" 2>/dev/null || true
+    APT_CACHE_MOUNTED=0
+  fi
+}}
+
+gvm_apt_cache_build_manifest() {{
+  local _manifest="$1"
+  shift
+  : > "$_manifest"
+  apt-get install --print-uris -qq --no-install-recommends "$@" 2>/dev/null \\
+    | awk -v arch="$GVM_GUEST_ARCH" '
+        NF == 4 && $3 ~ /^[1-9][0-9]{{0,11}}$/ && $4 ~ /^SHA256:[0-9a-f]{{64}}$/ {{
+          fn = $2
+          if (fn ~ /^[a-z0-9][a-z0-9.+-]+_[A-Za-z0-9.+~-]+(%3a[A-Za-z0-9.+~-]+)?_(arm64|amd64|all)\\.deb$/) {{
+            if (fn ~ ("_(" arch "|all)\\.deb$")) {{
+              print fn "\\t" $3 "\\t" substr($4, 8)
+            }}
+          }}
+        }}
+      ' > "$_manifest" || true
+}}
+
+gvm_apt_cache_stage_in() {{
+  local _manifest="$1"
+  [ "$APT_CACHE_MOUNTED" -eq 1 ] && [ -s "$_manifest" ] || return 0
+  rm -rf "$APT_STAGE_DIR"
+  mkdir -p "$APT_STAGE_DIR" "$APT_ARCHIVES_DIR"
+  chmod 0700 "$APT_STAGE_DIR"
+  : > "$APT_STAGE_DIR/.imported.list"
+  awk -F'\\t' '{{print $1}}' "$_manifest" > "$APT_STAGE_DIR/.wanted.list"
+
+  # Prune stale/unrelated/unsafe entries in untrusted cache mount
+  local _entry _base
+  while IFS= read -r -d '' _entry; do
+    _base="$(basename "$_entry")"
+    [ "$_base" = "lost+found" ] && continue
+    if [ -L "$_entry" ] || [ -d "$_entry" ] || ! grep -Fqx -- "$_base" "$APT_STAGE_DIR/.wanted.list"; then
+      rm -rf -- "$_entry" 2>/dev/null || true
+    fi
+  done < <(find "$APT_CACHE_MNT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+
+  # Copy into local root 0700 staging FIRST, verify size + sha256sum on local copy, then mv into archives
+  local _fn _exp_sz _exp_sha _src _src_sz _tmp _tmp_sz _got_sha _checked=0
+  while IFS=$'\\t' read -r _fn _exp_sz _exp_sha; do
+    [ -n "$_fn" ] || continue
+    _src="$APT_CACHE_MNT/$_fn"
+    if [ ! -e "$_src" ] && [ ! -L "$_src" ]; then
+      continue
+    fi
+    if [ -L "$_src" ] || [ ! -f "$_src" ]; then
+      rm -rf -- "$_src" 2>/dev/null || true
+      APT_CACHE_REJECTED=$((APT_CACHE_REJECTED + 1))
+      continue
+    fi
+    _src_sz="$(stat -c %s "$_src" 2>/dev/null || echo -1)"
+    if [ "$_src_sz" != "$_exp_sz" ]; then
+      rm -f -- "$_src" 2>/dev/null || true
+      APT_CACHE_REJECTED=$((APT_CACHE_REJECTED + 1))
+      continue
+    fi
+    _tmp="$APT_STAGE_DIR/$_fn"
+    rm -f -- "$_tmp"
+    if ! cp --no-dereference -- "$_src" "$_tmp" 2>/dev/null; then
+      rm -f -- "$_tmp" "$_src" 2>/dev/null || true
+      APT_CACHE_REJECTED=$((APT_CACHE_REJECTED + 1))
+      continue
+    fi
+    _tmp_sz="$(stat -c %s "$_tmp" 2>/dev/null || echo -1)"
+    _got_sha="$(sha256sum "$_tmp" 2>/dev/null | awk '{{print $1}}')"
+    if [ "$_tmp_sz" = "$_exp_sz" ] && [ "$_got_sha" = "$_exp_sha" ]; then
+      mv -f -- "$_tmp" "$APT_ARCHIVES_DIR/$_fn"
+      printf '%s\\n' "$_fn" >> "$APT_STAGE_DIR/.imported.list"
+      APT_CACHE_HITS=$((APT_CACHE_HITS + 1))
+    else
+      rm -f -- "$_tmp" "$_src" 2>/dev/null || true
+      APT_CACHE_REJECTED=$((APT_CACHE_REJECTED + 1))
+    fi
+    _checked=$((_checked + 1))
+    if [ $((_checked % 20)) -eq 0 ]; then
+      emit_step gui_deps
+    fi
+  done < "$_manifest"
+}}
+
+gvm_apt_cache_clear_imported() {{
+  if [ -f "$APT_STAGE_DIR/.imported.list" ]; then
+    local _fn
+    while IFS= read -r _fn; do
+      [ -n "$_fn" ] && rm -f -- "$APT_ARCHIVES_DIR/$_fn" 2>/dev/null || true
+    done < "$APT_STAGE_DIR/.imported.list"
+  fi
+  rm -f -- "$APT_ARCHIVES_DIR/partial/"* 2>/dev/null || true
+  rm -rf "$APT_STAGE_DIR"
+}}
+
+gvm_apt_cache_stage_out() {{
+  local _manifest="$1"
+  if [ "$APT_CACHE_MOUNTED" -eq 1 ] && [ -s "$_manifest" ]; then
+    local _fn _exp_sz _exp_sha _avail_kb _local _dst _loc_sz _loc_sha
+    while IFS=$'\\t' read -r _fn _exp_sz _exp_sha; do
+      [ -n "$_fn" ] || continue
+      _avail_kb="$(df -Pk "$APT_CACHE_MNT" 2>/dev/null | awk 'NR==2{{print $4}}')"
+      if ! [[ "$_avail_kb" =~ ^[0-9]+$ ]] || [ "$_avail_kb" -lt 524288 ]; then
+        break
+      fi
+      _dst="$APT_CACHE_MNT/$_fn"
+      if [ -f "$_dst" ] && [ ! -L "$_dst" ] && [ "$(stat -c %s "$_dst" 2>/dev/null || echo -1)" = "$_exp_sz" ] \\
+         && [ -f "$APT_STAGE_DIR/.imported.list" ] && grep -Fqx -- "$_fn" "$APT_STAGE_DIR/.imported.list"; then
+        continue
+      fi
+      _local="$APT_ARCHIVES_DIR/$_fn"
+      if [ -f "$_local" ] && [ ! -L "$_local" ]; then
+        _loc_sz="$(stat -c %s "$_local" 2>/dev/null || echo -1)"
+        if [ "$_loc_sz" = "$_exp_sz" ]; then
+          _loc_sha="$(sha256sum "$_local" 2>/dev/null | awk '{{print $1}}')"
+          if [ "$_loc_sha" = "$_exp_sha" ]; then
+            if cp --no-dereference -- "$_local" "$APT_CACHE_MNT/.tmp.$_fn" 2>/dev/null; then
+              mv -f -- "$APT_CACHE_MNT/.tmp.$_fn" "$_dst" 2>/dev/null || rm -f -- "$APT_CACHE_MNT/.tmp.$_fn" 2>/dev/null || true
+            fi
+          fi
+        fi
+      fi
+    done < "$_manifest"
+    rm -f -- "$APT_CACHE_MNT"/.tmp.* 2>/dev/null || true
+  fi
+  gvm_unmount_apt_cache
+  rm -rf "$APT_STAGE_DIR" "$_manifest"
+}}
+"""
 
 
 def _build_builder_script(
@@ -841,6 +1587,7 @@ def _build_builder_script(
     guest_arch: str = 'arm64',
     use_serial_markers: bool = False,
     build_nonce: str = '',
+    apt_cache_enabled: bool = False,
 ) -> str:
     if guest_arch not in ('arm64', 'amd64'):
         raise artifacts.DebianArtifactError('invalid_arch', f'不支持的构建架构：{guest_arch}')
@@ -862,6 +1609,7 @@ def _build_builder_script(
         f"  {' '.join(artifacts.PINYIN_PACKAGES)}{extra_pkgs} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\\n"
         "  libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0"
     )
+    apt_cache_unmount_trap = 'declare -F gvm_unmount_apt_cache >/dev/null 2>&1 && gvm_unmount_apt_cache; ' if apt_cache_enabled else ''
     if use_serial_markers:
         if not build_nonce or not re.fullmatch(r'[0-9a-f]{16,64}', build_nonce):
             raise ValueError('build_nonce must be a 16..64 char lowercase hex token for serial markers')
@@ -869,9 +1617,10 @@ def _build_builder_script(
             f'BUILD_NONCE="{build_nonce}"\n'
             'exec > >(tee /dev/ttyS0) 2>&1\n'
             'stage=setup\n'
-            'trap \'rc=$?; set +e; if ((rc)); then printf "\\nGVM_FAILED=%s %s %s\\n" "$BUILD_NONCE" "$stage" "$rc" > /dev/ttyS0; sync; poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }; fi\' EXIT\n'
+            f'trap \'rc=$?; set +e; {apt_cache_unmount_trap}if ((rc)); then printf "\\nGVM_FAILED=%s %s %s\\n" "$BUILD_NONCE" "$stage" "$rc" > /dev/ttyS0; sync; poweroff -ff 2>/dev/null || {{ echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }}; fi\' EXIT\n'
             'emit_step() { printf "\\nGVM_STEP=%s\\n" "$1" > /dev/ttyS0; }\n'
             'emit_apt() { printf "\\nGVM_APT=%s %s %s\\n" "$1" "$2" "$3" > /dev/ttyS0; }\n'
+            'emit_apt_cache_stats() { printf "\\nGVM_APTCACHE %s %s %s %s\\n" "$BUILD_NONCE" "$1" "$2" "$3" > /dev/ttyS0; }\n'
         )
         emit_ok_final = (
             'sync\n'
@@ -891,24 +1640,60 @@ def _build_builder_script(
     else:
         setup_io = (
             'stage=setup\n'
-            'trap \'rc=$?; set +e; if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp 2>/dev/null && mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed 2>/dev/null; sync; poweroff -ff 2>/dev/null || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }; fi\' EXIT\n'
+            f'trap \'rc=$?; set +e; {apt_cache_unmount_trap}if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp 2>/dev/null && mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed 2>/dev/null; sync; poweroff -ff 2>/dev/null || {{ echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }}; fi\' EXIT\n'
             'mkdir -p /mnt/gvm-out\n'
             'mount -t virtiofs gvm-out /mnt/gvm-out\n'
             'exec > >(tee /mnt/gvm-out/build.log /dev/hvc0) 2>&1\n'
             'emit_step() { echo "STEP=$1" > /mnt/gvm-out/step.txt; }\n'
             'emit_apt() { echo "$1 $2 $3" > /mnt/gvm-out/apt.tmp 2>/dev/null && mv /mnt/gvm-out/apt.tmp /mnt/gvm-out/apt 2>/dev/null; }\n'
+            'emit_apt_cache_stats() { printf "%s %s %s\\n" "$1" "$2" "$3" > /mnt/gvm-out/apt-cache-stats.tmp 2>/dev/null && mv /mnt/gvm-out/apt-cache-stats.tmp /mnt/gvm-out/apt-cache-stats.txt 2>/dev/null; }\n'
         )
         emit_ok_final = 'sync\necho "OK" > /mnt/gvm-out/BUILD_OK\nsync\n'
         davfs_cleanup = ''
 
+    apt_cache_funcs = (
+        _build_apt_cache_shell_functions(guest_arch, use_serial_markers=use_serial_markers) + '\n'
+        if apt_cache_enabled else ''
+    )
+    apt_cache_verify = (
+        'gvm_unmount_apt_cache\n'
+        'rm -rf /var/cache/apt/gvm-stage /tmp/gvm-gui-manifest.tsv\n'
+        'rmdir /mnt/gvm-apt-cache 2>/dev/null || true\n'
+        if apt_cache_enabled else ''
+    )
+
     mirror_setup = ''
     mirror_restore = ''
     mirror_verify = ''
-    gui_install_block = (
-        'for _i in 1 2 3; do apt-get update -y && break || { rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }; done\n'
-        'install_packages --no-install-recommends \\\n'
-        f'{gui_pkgs}'
-    )
+    if apt_cache_enabled:
+        gui_install_block = (
+            'gvm_mount_apt_cache\n'
+            'for _i in 1 2 3; do apt-get update -y && break || { rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }; done\n'
+            'gvm_apt_cache_build_manifest /tmp/gvm-gui-manifest.tsv \\\n'
+            f'{gui_pkgs}\n'
+            'gvm_apt_cache_stage_in /tmp/gvm-gui-manifest.tsv\n'
+            'if ! install_packages --no-install-recommends \\\n'
+            f'{gui_pkgs}; then\n'
+            '  rc=$?\n'
+            '  if [ "$APT_CACHE_HITS" -gt 0 ]; then\n'
+            '    echo "Cached APT install failed, retrying uncached" >&2\n'
+            '    APT_CACHE_FALLBACK=1\n'
+            '    dpkg --configure -a || true\n'
+            '    gvm_apt_cache_clear_imported\n'
+            '    install_packages --no-install-recommends \\\n'
+            f'{gui_pkgs}\n'
+            '  else\n'
+            '    exit "$rc"\n'
+            '  fi\n'
+            'fi\n'
+            'gvm_apt_cache_stage_out /tmp/gvm-gui-manifest.tsv'
+        )
+    else:
+        gui_install_block = (
+            'for _i in 1 2 3; do apt-get update -y && break || { rc=$?; [ "$_i" -eq 3 ] && exit "$rc"; sleep 3; }; done\n'
+            'install_packages --no-install-recommends \\\n'
+            f'{gui_pkgs}'
+        )
     if mirror_key != 'official':
         mirror_host = artifacts.DEBIAN_MIRRORS[mirror_key].apt_host
         all_mirror_hosts_re = '|'.join(
@@ -951,24 +1736,75 @@ def _build_builder_script(
             '  echo "WARNING: /etc/apt/mirrors/*.list unavailable; continuing with official Debian mirrors" >&2\n'
             'fi\n\n'
         )
-        gui_install_block = (
-            'if [ "$MIRROR_ACTIVE" -eq 1 ]; then\n'
-            '  if ! (apt-get -o Acquire::Retries=2 update -y && install_packages -o Acquire::Retries=2 --no-install-recommends \\\n'
-            f'{gui_pkgs}); then\n'
-            '    echo "Mirror APT failed, falling back to official Debian mirrors" >&2\n'
-            '    restore_official_mirrors\n'
-            '    dpkg --configure -a || true\n'
-            '    rm -rf /var/lib/apt/lists/*\n'
-            '    apt-get update -y\n'
-            '    install_packages --no-install-recommends \\\n'
-            f'{gui_pkgs}\n'
-            '  fi\n'
-            'else\n'
-            '  apt-get update -y\n'
-            '  install_packages --no-install-recommends \\\n'
-            f'{gui_pkgs}\n'
-            'fi'
-        )
+        if apt_cache_enabled:
+            gui_install_block = (
+                'gvm_mount_apt_cache\n'
+                'if [ "$MIRROR_ACTIVE" -eq 1 ]; then\n'
+                '  _mirror_ok=0\n'
+                '  if apt-get -o Acquire::Retries=2 update -y; then\n'
+                '    gvm_apt_cache_build_manifest /tmp/gvm-gui-manifest.tsv \\\n'
+                f'{gui_pkgs}\n'
+                '    gvm_apt_cache_stage_in /tmp/gvm-gui-manifest.tsv\n'
+                '    if install_packages -o Acquire::Retries=2 --no-install-recommends \\\n'
+                f'{gui_pkgs}; then\n'
+                '      _mirror_ok=1\n'
+                '    fi\n'
+                '  fi\n'
+                '  if [ "$_mirror_ok" -eq 0 ]; then\n'
+                '    echo "Mirror APT failed, falling back to official Debian mirrors" >&2\n'
+                '    if [ "$APT_CACHE_HITS" -gt 0 ]; then\n'
+                '      APT_CACHE_FALLBACK=1\n'
+                '    fi\n'
+                '    restore_official_mirrors\n'
+                '    dpkg --configure -a || true\n'
+                '    gvm_apt_cache_clear_imported\n'
+                '    rm -rf /var/lib/apt/lists/*\n'
+                '    apt-get update -y\n'
+                '    gvm_apt_cache_build_manifest /tmp/gvm-gui-manifest.tsv \\\n'
+                f'{gui_pkgs}\n'
+                '    install_packages --no-install-recommends \\\n'
+                f'{gui_pkgs}\n'
+                '  fi\n'
+                'else\n'
+                '  apt-get update -y\n'
+                '  gvm_apt_cache_build_manifest /tmp/gvm-gui-manifest.tsv \\\n'
+                f'{gui_pkgs}\n'
+                '  gvm_apt_cache_stage_in /tmp/gvm-gui-manifest.tsv\n'
+                '  if ! install_packages --no-install-recommends \\\n'
+                f'{gui_pkgs}; then\n'
+                '    rc=$?\n'
+                '    if [ "$APT_CACHE_HITS" -gt 0 ]; then\n'
+                '      APT_CACHE_FALLBACK=1\n'
+                '      dpkg --configure -a || true\n'
+                '      gvm_apt_cache_clear_imported\n'
+                '      install_packages --no-install-recommends \\\n'
+                f'{gui_pkgs}\n'
+                '    else\n'
+                '      exit "$rc"\n'
+                '    fi\n'
+                '  fi\n'
+                'fi\n'
+                'gvm_apt_cache_stage_out /tmp/gvm-gui-manifest.tsv'
+            )
+        else:
+            gui_install_block = (
+                'if [ "$MIRROR_ACTIVE" -eq 1 ]; then\n'
+                '  if ! (apt-get -o Acquire::Retries=2 update -y && install_packages -o Acquire::Retries=2 --no-install-recommends \\\n'
+                f'{gui_pkgs}); then\n'
+                '    echo "Mirror APT failed, falling back to official Debian mirrors" >&2\n'
+                '    restore_official_mirrors\n'
+                '    dpkg --configure -a || true\n'
+                '    rm -rf /var/lib/apt/lists/*\n'
+                '    apt-get update -y\n'
+                '    install_packages --no-install-recommends \\\n'
+                f'{gui_pkgs}\n'
+                '  fi\n'
+                'else\n'
+                '  apt-get update -y\n'
+                '  install_packages --no-install-recommends \\\n'
+                f'{gui_pkgs}\n'
+                'fi'
+            )
         mirror_restore = (
             'restore_official_mirrors\n'
             'if [ "$MIRROR_ACTIVE" -eq 1 ]; then\n'
@@ -1015,7 +1851,7 @@ install_packages() {{
   done)
 }}
 
-{mirror_setup}stage=gui_deps
+{apt_cache_funcs}{mirror_setup}stage=gui_deps
 emit_step gui_deps
 {gui_install_block}
 
@@ -1073,7 +1909,7 @@ MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme
 DESK
 update-desktop-database /usr/share/applications 2>/dev/null || true
 
-{mirror_restore}apt-get clean
+{apt_cache_verify}{mirror_restore}apt-get clean
 rm -rf /var/lib/apt/lists/*
 cloud-init clean --logs --machine-id || {{ echo "cloud-init clean failed, using shell fallback" >&2; rm -rf /var/lib/cloud/instances /var/lib/cloud/instance /var/lib/cloud/sem /var/lib/cloud/data /var/log/cloud-init*; }}
 truncate -s 0 /etc/machine-id
@@ -1104,6 +1940,7 @@ def _make_builder_seed(
     guest_arch: str = 'arm64',
     use_serial_markers: bool = False,
     build_nonce: str = '',
+    apt_cache_enabled: bool = False,
 ) -> None:
     script = _build_builder_script(
         proxy_port=proxy_port,
@@ -1112,6 +1949,7 @@ def _make_builder_seed(
         guest_arch=guest_arch,
         use_serial_markers=use_serial_markers,
         build_nonce=build_nonce,
+        apt_cache_enabled=apt_cache_enabled,
     )
     meta_data = f'instance-id: gold-build-{int(time.time())}\nlocal-hostname: gold-golden\n'
     b64 = base64.b64encode(script.encode('utf-8')).decode('ascii')
@@ -1200,9 +2038,10 @@ def _build_windows_qemu_cmd(
     seed_iso: Path,
     relay_port: int,
     serial_log: Path,
+    apt_cache_disk: Path | None = None,
 ) -> list[str]:
     """Build fail-closed QEMU argv for Windows golden image build (-nodefaults, single netdev, no -no-shutdown)."""
-    return [
+    cmd = [
         str(qemu_bin),
         '-no-user-config',
         '-machine', f'q35,accel={pcompat.windows_qemu_accel()}',
@@ -1215,13 +2054,21 @@ def _build_windows_qemu_cmd(
         '-drive', f'if=pflash,format=raw,readonly=on,file={_qemu_escape(ovmf_code)}',
         '-drive', f'if=pflash,format=raw,file={_qemu_escape(efi)}',
         '-drive', f'if=virtio,format=qcow2,file={_qemu_escape(disk)}',
+    ]
+    if apt_cache_disk is not None:
+        cmd.extend([
+            '-drive', f'if=none,id=aptcache,format=qcow2,file={_qemu_escape(apt_cache_disk)},discard=unmap',
+            '-device', 'virtio-blk-pci,drive=aptcache,serial=GVMAPTCACHE',
+        ])
+    cmd.extend([
         '-drive', f'id=cd-seed,if=none,media=cdrom,readonly=on,format=raw,file={_qemu_escape(seed_iso)}',
         '-device', 'ide-cd,bus=ide.0,drive=cd-seed',
         '-netdev', f'socket,id=net0,connect=127.0.0.1:{relay_port}',
         '-device', f'virtio-net-pci,netdev=net0,mac={GUEST_MAC}',
         '-device', 'virtio-rng-pci',
         '-serial', f'file:{serial_log}',
-    ]
+    ])
+    return cmd
 
 
 def _build_golden_windows_qemu(
@@ -1238,6 +2085,7 @@ def _build_golden_windows_qemu(
     cancel_check,
     set_policy_cb,
     report,
+    telemetry_out: dict | None = None,
 ) -> dict:
     def _check_cancel() -> None:
         if callable(cancel_check) and cancel_check():
@@ -1273,6 +2121,7 @@ def _build_golden_windows_qemu(
 
     dl_source_label = '官方源' if mirror == 'official' else artifacts.DEBIAN_MIRRORS[artifacts.DEBIAN_MIRRORS[mirror].cloud_mirror_key or 'official'].label
     report('downloading_debian', 26, f'正在获取并校验官方 Debian 13 AMD64 镜像（来源：{dl_source_label}）')
+    img_resume_info: dict = {}
     img_res = ensure_debian_base_image(
         state_dir,
         arch='amd64',
@@ -1282,9 +2131,18 @@ def _build_golden_windows_qemu(
         progress_cb=report,
         cancel_check=cancel_check,
         return_source=True,
+        resume_info_out=img_resume_info,
     )
     base_qcow2, cloud_source = img_res if isinstance(img_res, tuple) else (img_res, 'official')
+    if telemetry_out is not None:
+        telemetry_out['debian_image_resumed'] = bool(img_resume_info.get('resumed', False))
     _check_cancel()
+
+    apt_cache_disk = _prepare_windows_apt_cache_disk(state_dir, qemu_img=qemu_img)
+    apt_cache_enabled = apt_cache_disk is not None
+    _qcow2_path_unused, dirty_path = _windows_apt_cache_paths(state_dir)
+    if telemetry_out is not None:
+        telemetry_out['apt_cache_enabled'] = apt_cache_enabled
 
     work_base = artifacts.tmp_root(state_dir)
     work = Path(tempfile.mkdtemp(prefix='gold-deb-builder-', dir=str(work_base))).resolve(strict=True)
@@ -1319,6 +2177,7 @@ def _build_golden_windows_qemu(
             guest_arch='amd64',
             use_serial_markers=True,
             build_nonce=build_nonce,
+            apt_cache_enabled=apt_cache_enabled,
         )
         _check_cancel()
 
@@ -1373,7 +2232,11 @@ def _build_golden_windows_qemu(
                 seed_iso=seed_iso,
                 relay_port=relay.listen_port,
                 serial_log=serial_log,
+                apt_cache_disk=apt_cache_disk,
             )
+            if apt_cache_disk is not None:
+                # R2-7: write dirty marker BEFORE launching QEMU; only cleared after clean exit + BUILD_OK
+                registry.write_private(dirty_path, {'job_id': job_id, 'started_at': _now_iso()})
             child = pcompat.popen_in_job(
                 qemu_cmd,
                 job_obj,
@@ -1508,10 +2371,18 @@ def _build_golden_windows_qemu(
                 )
 
             _cur, _apt, failed_marker, ok_matched = _parse_serial_markers(serial_log, build_nonce)
+            cache_stats = _parse_serial_apt_cache_stats(serial_log, build_nonce)
+            if cache_stats is not None and telemetry_out is not None:
+                telemetry_out['apt_cache_hits'] = cache_stats[0]
+                telemetry_out['apt_cache_rejected'] = cache_stats[1]
+                telemetry_out['apt_cache_fallback'] = cache_stats[2]
             if failed_marker is not None:
                 raise _format_guest_failure(failed_marker)
             if child.returncode != 0 or not ok_matched:
                 raise _format_unmarked_failure(_cur)
+
+            if apt_cache_disk is not None:
+                _unlink_safe_no_symlink(dirty_path)
 
             report('importing_golden', 95, '正在校验并发布新代际 Debian 13 AMD64 母镜像')
             meta = artifacts.import_golden_template(
@@ -1531,9 +2402,27 @@ def _build_golden_windows_qemu(
                     'cjk_fonts': True,
                     'apt_mirror': mirror,
                     'cloud_image_source': cloud_source,
+                    'debian_image_resumed': bool(img_resume_info.get('resumed', False)),
+                    'apt_cache_enabled': apt_cache_enabled,
+                    'apt_cache_hits': cache_stats[0] if cache_stats is not None else 0,
+                    'apt_cache_rejected': cache_stats[1] if cache_stats is not None else 0,
+                    'apt_cache_fallback': cache_stats[2] if cache_stats is not None else False,
                 },
             )
             build_succeeded = True
+            diag.record_download_event(
+                component='golden_build',
+                stage='success',
+                state_dir=state_dir,
+                mirror_key=mirror,
+                proxy_configured=proxy_port is not None,
+                proxy_port=proxy_port,
+                debian_image_resumed=bool(img_resume_info.get('resumed', False)),
+                apt_cache_enabled=apt_cache_enabled,
+                apt_cache_hits=cache_stats[0] if cache_stats is not None else 0,
+                apt_cache_rejected=cache_stats[1] if cache_stats is not None else 0,
+                apt_cache_fallback=cache_stats[2] if cache_stats is not None else False,
+            )
             report('completed', 100, f'Debian 13 AMD64 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
             return meta
         except Exception:
@@ -1600,6 +2489,13 @@ def build_golden_template(
     prev_sigint = None
     installed_signals = False
     build_policy: debian_policy.DebianBuildPacketPolicy | None = None
+    build_telemetry: dict[str, object] = {
+        'debian_image_resumed': None,
+        'apt_cache_enabled': None,
+        'apt_cache_hits': None,
+        'apt_cache_rejected': None,
+        'apt_cache_fallback': None,
+    }
 
     def is_cancelled() -> bool:
         nonlocal cancel_requested
@@ -1634,6 +2530,11 @@ def build_golden_template(
             packet_stats=build_policy.snapshot() if build_policy is not None else None,
             apt_mirror=mirror_key,
             proxy_port_configured=proxy_port is not None,
+            debian_image_resumed=build_telemetry['debian_image_resumed'] if type(build_telemetry['debian_image_resumed']) is bool else None,
+            apt_cache_enabled=build_telemetry['apt_cache_enabled'] if type(build_telemetry['apt_cache_enabled']) is bool else None,
+            apt_cache_hits=build_telemetry['apt_cache_hits'] if type(build_telemetry['apt_cache_hits']) is int else None,
+            apt_cache_rejected=build_telemetry['apt_cache_rejected'] if type(build_telemetry['apt_cache_rejected']) is int else None,
+            apt_cache_fallback=build_telemetry['apt_cache_fallback'] if type(build_telemetry['apt_cache_fallback']) is bool else None,
         )
 
     if threading.current_thread() is threading.main_thread():
@@ -1668,6 +2569,7 @@ def build_golden_template(
                 cancel_check=is_cancelled,
                 set_policy_cb=_set_policy,
                 report=report,
+                telemetry_out=build_telemetry,
             )
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
         _check_cancelled()
@@ -1692,6 +2594,7 @@ def build_golden_template(
 
         dl_source_label = '官方源' if mirror_key == 'official' else artifacts.DEBIAN_MIRRORS[artifacts.DEBIAN_MIRRORS[mirror_key].cloud_mirror_key or 'official'].label
         report('downloading_debian', 26, f'正在获取并校验 Debian 13 官方镜像（来源：{dl_source_label}）')
+        img_resume_info: dict = {}
         tar_result = ensure_debian_base_tar(
             state_dir,
             staged_tar=staged_tar,
@@ -1700,11 +2603,16 @@ def build_golden_template(
             progress_cb=report,
             cancel_check=is_cancelled,
             return_source=True,
+            resume_info_out=img_resume_info,
         )
         if not isinstance(tar_result, tuple):
             raise RuntimeError('expected (path, source) tuple from ensure_debian_base_tar')
         tar_path, cloud_source = tar_result
+        build_telemetry['debian_image_resumed'] = bool(img_resume_info.get('resumed', False))
         _check_cancelled()
+
+        apt_cache_dir = _prepare_macos_apt_cache_dir(state_dir)
+        build_telemetry['apt_cache_enabled'] = True
 
         # Canonical private 0700 workdir under STATE_DIR/debian/tmp (never symlinked /tmp!).
         work = Path(tempfile.mkdtemp(prefix='gold-deb-builder-', dir=str(work_base))).resolve(strict=True)
@@ -1728,6 +2636,7 @@ def build_golden_template(
                 proxy_port=proxy_port,
                 mirror=mirror_key,
                 mirror_direct=mirror_direct,
+                apt_cache_enabled=True,
             )
             _check_cancelled()
 
@@ -1782,7 +2691,8 @@ def build_golden_template(
                     [str(helper_bin), '--disk', str(disk), '--seed-iso', str(seed_iso),
                      '--efi-vars', str(efi), '--mac', GUEST_MAC, '--cpus', '4', '--memory-mib', '4096',
                      '--net-fd', str(vm_fd), '--serial-log', str(work / 'serial.log'),
-                     '--share', f'gvm-out:{gvm_out}:rw'],
+                     '--share', f'gvm-out:{gvm_out}:rw',
+                     '--share', f'gvm-apt-cache:{apt_cache_dir}:rw'],
                     pass_fds=(vm_fd, build_lock_fd), stdin=subprocess.DEVNULL, close_fds=True,
                 )
                 vm_sock.close()
@@ -1812,6 +2722,7 @@ def build_golden_template(
                         raise artifacts.DebianArtifactError('gvproxy_exited', '构建网络后端 gvproxy 异常退出')
                     now = time.monotonic()
                     if now - last_poll >= 1:
+                        _check_macos_apt_cache_live(apt_cache_dir)
                         if failure_path.exists():
                             raise _guest_failure(failure_path)
                         cur = _guest_marker(step_file)
@@ -1939,6 +2850,11 @@ def build_golden_template(
                             proxy_port=proxy_port,
                         ),
                     )
+                cache_stats = _read_macos_apt_cache_stats(gvm_out)
+                if cache_stats is not None:
+                    build_telemetry['apt_cache_hits'] = cache_stats[0]
+                    build_telemetry['apt_cache_rejected'] = cache_stats[1]
+                    build_telemetry['apt_cache_fallback'] = cache_stats[2]
                 if failure_path.exists():
                     raise _guest_failure(failure_path)
                 if child.returncode != 0 or not (gvm_out / 'BUILD_OK').is_file():
@@ -1958,9 +2874,27 @@ def build_golden_template(
                         'cjk_fonts': True,
                         'apt_mirror': mirror_key,
                         'cloud_image_source': cloud_source,
+                        'debian_image_resumed': bool(build_telemetry['debian_image_resumed']),
+                        'apt_cache_enabled': True,
+                        'apt_cache_hits': cache_stats[0] if cache_stats is not None else 0,
+                        'apt_cache_rejected': cache_stats[1] if cache_stats is not None else 0,
+                        'apt_cache_fallback': cache_stats[2] if cache_stats is not None else False,
                     },
                 )
                 build_succeeded = True
+                diag.record_download_event(
+                    component='golden_build',
+                    stage='success',
+                    state_dir=state_dir,
+                    mirror_key=mirror_key,
+                    proxy_configured=proxy_port is not None,
+                    proxy_port=proxy_port,
+                    debian_image_resumed=bool(build_telemetry['debian_image_resumed']),
+                    apt_cache_enabled=True,
+                    apt_cache_hits=cache_stats[0] if cache_stats is not None else 0,
+                    apt_cache_rejected=cache_stats[1] if cache_stats is not None else 0,
+                    apt_cache_fallback=cache_stats[2] if cache_stats is not None else False,
+                )
                 report('completed', 100, f'Debian 13 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
                 return meta
             finally:
@@ -1986,6 +2920,7 @@ def build_golden_template(
                 if build_policy is not None:
                     print(f'[debian_builder] Packet filter stats: {build_policy.snapshot()}', file=sys.stderr, flush=True)
         finally:
+            _postbuild_prune_macos_apt_cache(apt_cache_dir)
             if not build_succeeded:
                 try:
                     _preserve_failure_logs(state_dir, work, gvm_out, job_id)
@@ -2007,6 +2942,11 @@ def build_golden_template(
             proxy_port=proxy_port,
             error_code=err_code.lower() if isinstance(err_code, str) else 'build_failed',
             exc=exc,
+            debian_image_resumed=build_telemetry['debian_image_resumed'] if type(build_telemetry['debian_image_resumed']) is bool else None,
+            apt_cache_enabled=build_telemetry['apt_cache_enabled'] if type(build_telemetry['apt_cache_enabled']) is bool else None,
+            apt_cache_hits=build_telemetry['apt_cache_hits'] if type(build_telemetry['apt_cache_hits']) is int else None,
+            apt_cache_rejected=build_telemetry['apt_cache_rejected'] if type(build_telemetry['apt_cache_rejected']) is int else None,
+            apt_cache_fallback=build_telemetry['apt_cache_fallback'] if type(build_telemetry['apt_cache_fallback']) is bool else None,
         )
         report(terminal_phase, 0, msg, error=err_code)
         raise

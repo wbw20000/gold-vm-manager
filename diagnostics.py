@@ -291,6 +291,11 @@ def record_download_event(
     expected_bytes: int | None = None,
     duration_ms: int | None = None,
     sha256_matched: bool | None = None,
+    debian_image_resumed: bool | None = None,
+    apt_cache_enabled: bool | None = None,
+    apt_cache_hits: int | None = None,
+    apt_cache_rejected: int | None = None,
+    apt_cache_fallback: bool | None = None,
 ) -> bool:
     """Append a strictly structured download diagnostic record. Fail-safe: never raises."""
     try:
@@ -336,6 +341,16 @@ def record_download_event(
             'duration_ms': _clean_int(duration_ms, min_val=0),
             'sha256_matched': sha256_matched if type(sha256_matched) is bool else None,
         }
+        if type(debian_image_resumed) is bool:
+            ev['debian_image_resumed'] = debian_image_resumed
+        if type(apt_cache_enabled) is bool:
+            ev['apt_cache_enabled'] = apt_cache_enabled
+        if apt_cache_hits is not None:
+            ev['apt_cache_hits'] = _clean_int(apt_cache_hits, min_val=0, max_val=100000)
+        if apt_cache_rejected is not None:
+            ev['apt_cache_rejected'] = _clean_int(apt_cache_rejected, min_val=0, max_val=100000)
+        if type(apt_cache_fallback) is bool:
+            ev['apt_cache_fallback'] = apt_cache_fallback
         payload = (json.dumps(ev, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
 
         if pcompat.is_reparse_or_symlink(target_state):
@@ -871,6 +886,11 @@ def _read_golden_build_summary(state_dir: Path) -> tuple[dict | None, str | None
         'progress': data.get('progress') if isinstance(data.get('progress'), (int, float)) else None,
         'apt_mirror': mirror_clean,
         'proxy_port_configured': data.get('proxy_port_configured') if type(data.get('proxy_port_configured')) is bool else None,
+        'debian_image_resumed': data.get('debian_image_resumed') if type(data.get('debian_image_resumed')) is bool else None,
+        'apt_cache_enabled': data.get('apt_cache_enabled') if type(data.get('apt_cache_enabled')) is bool else None,
+        'apt_cache_hits': _clean_int(data.get('apt_cache_hits'), min_val=0, max_val=100000),
+        'apt_cache_rejected': _clean_int(data.get('apt_cache_rejected'), min_val=0, max_val=100000),
+        'apt_cache_fallback': data.get('apt_cache_fallback') if type(data.get('apt_cache_fallback')) is bool else None,
         'packet_stats_counters': counters_clean,
     }
     return summary, job_prefix

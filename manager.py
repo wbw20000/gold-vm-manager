@@ -49,7 +49,7 @@ else:
     oneclick = None
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.13'
+VERSION = '1.7.14'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
 VPN_VALIDATE_MAX_WIRE = 6 * 256 * 1024 + 16384
@@ -1114,6 +1114,9 @@ class Controller:
     def debian_cancel_golden(self, payload):
         return self._debian_call(self.debian.cancel_golden_build, payload)
 
+    def debian_clear_golden_cache(self, payload):
+        return self._debian_call(self.debian.clear_golden_cache, payload)
+
     def debian_create(self, payload):
         other_names = set() if pcompat.IS_WINDOWS else set(self.bases())
         return self._debian_call(self.debian.create_vm, payload, existing_other_names=other_names)
@@ -1764,6 +1767,8 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.debian_build_golden(payload)
             elif path == '/api/debian/golden/cancel':
                 value = self.server.controller.debian_cancel_golden(payload)
+            elif path == '/api/debian/golden/cache/clear':
+                value = self.server.controller.debian_clear_golden_cache(payload)
             elif path == '/api/debian/vms/create':
                 value = self.server.controller.debian_create(payload)
             elif path == '/api/debian/pick-directory':

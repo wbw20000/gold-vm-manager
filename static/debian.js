@@ -536,6 +536,21 @@
     });
   }
 
+  function handleClearGoldenCache() {
+    openModal({
+      title: '清理构建下载缓存？',
+      description: '将清理母镜像下载断点文件与 APT 软件包缓存，释放磁盘空间；不会影响已有虚拟机、已准备好的系统模板或运行中的代理组件。',
+      submitLabel: '清理缓存',
+      danger: true,
+      onSubmit: async () => {
+        const res = await req('/api/debian/golden/cache/clear', 'POST', {}, { timeoutMs: 30000 });
+        const freedMib = ((Number(res?.freed_bytes) || 0) / (1024 * 1024)).toFixed(1);
+        showNotice(`已清理构建下载缓存（释放 ${freedMib} MiB）`);
+        await refresh(true);
+      },
+    });
+  }
+
   function handleImportGolden() {
     openModal({
       title: '导入已有的系统模板',
@@ -1808,7 +1823,12 @@
     const dis = busy || Boolean(f?.building);
     const items = [];
     if (f?.goldenReady) items.push(['重新准备运行环境', handleBuildGolden]);
-    items.push(['导入已有的系统模板', handleImportGolden], ['检查运行环境', handlePrepareTools], ['导出诊断日志', () => window.GoldDiagnostics?.exportNow()]);
+    items.push(
+      ['导入已有的系统模板', handleImportGolden],
+      ['检查运行环境', handlePrepareTools],
+      ['清理构建下载缓存', handleClearGoldenCache],
+      ['导出诊断日志', () => window.GoldDiagnostics?.exportNow()],
+    );
     for (const [label, fn] of items) {
       panel.append(btn(label, 'debian-menu-item', () => runFromMenu(menu, toggleKey, fn), { disabled: dis, key: `${key}:${label}` }));
     }

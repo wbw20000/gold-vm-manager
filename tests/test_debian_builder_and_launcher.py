@@ -775,7 +775,7 @@ class DebianBuilderFixesTests(unittest.TestCase):
             self.assertEqual(src, 'official')
             self.assertEqual(list(artifacts.cache_dir(sdir4).glob('*.part')), [])
 
-            # 5. Cancelled mid-download on mirror -> stops immediately, cleans .part, never calls 2nd candidate
+            # 5. Cancelled mid-download on mirror -> stops immediately, RETAINS .part + verified_offset for resume, never calls 2nd candidate
             sdir5 = self.root / 'fb-cancel'
             sdir5.mkdir(mode=0o700)
             calls.clear()
@@ -793,7 +793,12 @@ class DebianBuilderFixesTests(unittest.TestCase):
                     debian_builder.ensure_debian_base_tar(sdir5, mirror='ustc', cancel_check=lambda: flag['cancel'])
             self.assertEqual(ctx.exception.code, 'golden_build_cancelled')
             self.assertEqual(len(calls), 1)
-            self.assertEqual(list(artifacts.cache_dir(sdir5).glob('*.part')), [])
+            part_p, meta_p, _lock_p = artifacts.part_paths(artifacts.cache_dir(sdir5), tiny_official)
+            self.assertTrue(part_p.is_file())
+            self.assertGreater(part_p.stat().st_size, 0)
+            meta_obj = artifacts.read_part_meta(meta_p, tiny_official)
+            self.assertIsNotNone(meta_obj)
+            self.assertEqual(meta_obj['verified_offset'], part_p.stat().st_size)
 
             # 6. Disk write / fsync ENOSPC -> aborts immediately as debian_disk_write_failed, cleans .part, never falls back
             sdir6 = self.root / 'fb-enospc'

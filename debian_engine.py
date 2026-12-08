@@ -1122,6 +1122,41 @@ class DebianController:
         self._emit('debian-golden', 'cancel', '已请求取消 Debian 13 母镜像构建任务')
         return {'ok': True, 'job_id': job_id, 'message': '已发送取消信号，正在停止母镜像构建任务'}
 
+    def clear_golden_cache(self, payload: dict | None = None) -> dict:
+        if payload is not None and (type(payload) is not dict or payload != {}):
+            raise DebianControllerError('清理缓存请求格式错误')
+        with self.lock:
+            if '__golden__' in self.operations:
+                raise DebianControllerError('已有母镜像准备或构建任务正在进行中，请稍候', 'busy', 409)
+            current = self.golden_build_status()
+            if current and current.get('active'):
+                raise DebianControllerError('已有 Debian 13 母镜像正在构建中，请等待当前任务完成', 'busy', 409)
+            self.operations['__golden__'] = {'action': 'clear-cache', 'started_at': _now_iso()}
+
+        try:
+            deb_root = artifacts.debian_root(self.state_dir)
+            registry.private_dir(deb_root)
+            lock_path = deb_root / 'build.lock'
+            try:
+                with pcompat.file_lock(lock_path, blocking=False):
+                    result = artifacts.clear_golden_build_cache(self.state_dir)
+            except BlockingIOError:
+                raise DebianControllerError('已有 Debian 13 母镜像构建任务正在执行，暂不能清理缓存', 'busy', 409) from None
+            except artifacts.DebianArtifactError as exc:
+                status = 409 if exc.code in ('busy', 'build_in_progress') else 500
+                raise DebianControllerError(str(exc), exc.code, status) from None
+            except (ValueError, PermissionError) as exc:
+                raise DebianControllerError(str(exc), 'unsafe_build_lock', 500) from None
+        finally:
+            with self.lock:
+                self.operations.pop('__golden__', None)
+
+        freed_bytes = int(result.get('freed_bytes', 0))
+        removed_count = int(result.get('removed_count', 0))
+        freed_mib = freed_bytes / (1024 * 1024)
+        self._emit('debian-golden', 'clear-cache', f'已清理母镜像构建下载缓存（释放 {freed_mib:.1f} MiB）')
+        return {'ok': True, 'freed_bytes': freed_bytes, 'removed_count': removed_count}
+
     def prepare_golden(self, payload: dict) -> dict:
         if type(payload) is not dict:
             raise DebianControllerError('母镜像准备请求格式错误')

@@ -90,7 +90,7 @@
 4. **能力协商与安装后自检**：
    - 扩展 `entry.py install` / `status` 返回 JSON 新增 `capabilities: ["win_pointer_v1"]`；Windows 下若响应缺少 `win_pointer_v1`，桥接方必须 fail-closed 返回 `windows_protocol_unsupported`；
    - `addon_bridge._execute_verified_install()` 在 `entry.py install` 返回成功后，**立即按 Windows 指针重新解析已安装 `entry.py`** 并校验其存在且有效；若解析失败返回 `entry_pointer_invalid`（绝不静默显示「未安装」）。
-5. **嵌入式 Python 模块隔离约定**：开源桥在 Windows 上以 `[sys.executable, '-I', '-X', 'utf8', '-B', str(ep), ...]` 调用 `entry.py`；扩展 `entry.py` 启动时必须将自身与版本根目录显式前置到 `sys.path`，绝不依赖底座 `app/` 目录内的任何模块。
+5. **嵌入式 Python 模块隔离与进程生命周期约定**：开源桥在 Windows 上以 `[sys.executable, '-I', '-X', 'utf8', '-B', str(ep), ...]` 在 `WindowsJobObject`（`KILL_ON_JOB_CLOSE`）内调用 `entry.py`；扩展 `entry.py` 启动时必须将自身与版本根目录显式前置到 `sys.path`、绝不依赖底座 `app/` 内模块，且**不得遗留后台常驻子进程或持有继承的 stdout 句柄**（超时或正常退出关闭 Job Object 时整树回收）。
 
 ---
 

@@ -254,7 +254,9 @@ internal static class Program
         }
         if (string.Equals(uri.Host, "goldvmmanager.com", StringComparison.OrdinalIgnoreCase))
         {
-            return AllowedSitePaths.Contains(path);
+            return string.IsNullOrEmpty(uri.Query)
+                && string.IsNullOrEmpty(uri.Fragment)
+                && AllowedSitePaths.Contains(path);
         }
         return false;
     }

@@ -191,6 +191,8 @@ def verify_windows_closure(root: Path = ROOT) -> dict[str, bytes]:
                     continue
                 if (root / f'{mod}.py').exists() and f'{mod}.py' not in py_set:
                     raise RuntimeError(f'Incomplete Windows Python closure: {rel} imports {mod}.py')
+                if rel == 'addon_bridge.py' and (root / f'{mod}.py').exists() and mod not in {'diagnostics', 'platform_compat'}:
+                    raise RuntimeError(f'addon_bridge.py local import {mod!r} violates strict allowlist')
     return snapshot
 
 

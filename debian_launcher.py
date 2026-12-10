@@ -454,14 +454,18 @@ mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
                 'GVM_DAVFS2_EOF\n'
                 '  DAV_PASS="$(tr -d "\\r\\n" < /run/gold-secrets/dav-secret)"\n'
                 '  : > /etc/davfs2/secrets\n'
-                '  chmod 0600 /etc/davfs2/secrets'
+                '  chmod 0600 /etc/davfs2/secrets\n'
+                '  _gvm_mount_deadline=$(( $(date +%s) + 20 ))'
             )
             for _tag, name, read_only in share_mounts:
-                safe_name = name.replace('/', '_')
+                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,39}', str(name)):
+                    raise ValueError(f'Unsafe share name for davfs2 boot script: {name!r}')
+                safe_name = str(name)
                 safe_dest = '/mnt/shared/' + safe_name
                 opts = 'ro' if read_only else 'rw'
                 q_dest = shlex.quote(safe_dest)
                 q_url = shlex.quote(f'http://{HOST_IP}:{share_port}/{safe_name}/')
+                q_name = shlex.quote(safe_name)
                 pid_file = f'/var/run/mount.davfs/mnt-shared-{safe_name}.pid'
                 q_pid = shlex.quote(pid_file)
                 mount_lines.append(
@@ -469,18 +473,20 @@ mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
                     f'  mkdir -p {q_dest}\n'
                     f'  _gvm_mounted=0\n'
                     f'  for _gvm_try in 1 2 3; do\n'
+                    f'    if [ "$(date +%s)" -ge "$_gvm_mount_deadline" ]; then break; fi\n'
                     f'    if timeout 3 mount -t davfs -o {opts},uid=golduser,gid=golduser,file_mode=0644,dir_mode=0755 {q_url} {q_dest} && mountpoint -q {q_dest}; then\n'
                     f'      _gvm_mounted=1\n'
                     f'      break\n'
                     f'    fi\n'
+                    f'    if [ -f {q_pid} ]; then kill "$(cat {q_pid} 2>/dev/null)" 2>/dev/null || true; fi\n'
                     f'    if mountpoint -q {q_dest}; then umount -l {q_dest} 2>/dev/null || true; fi\n'
                     f'    rm -f {q_pid}\n'
                     f'    sleep 1\n'
                     f'  done\n'
                     f'  if [ "$_gvm_mounted" = "1" ]; then\n'
-                    f'    [ -w /dev/ttyS0 ] && echo "gold-share-mounted: {safe_name}" > /dev/ttyS0 || true\n'
+                    f'    [ -w /dev/ttyS0 ] && printf "gold-share-mounted: %s\\n" {q_name} > /dev/ttyS0 || true\n'
                     f'  else\n'
-                    f'    [ -w /dev/ttyS0 ] && echo "gold-share-mount-failed: {safe_name}" > /dev/ttyS0 || true\n'
+                    f'    [ -w /dev/ttyS0 ] && printf "gold-share-mount-failed: %s\\n" {q_name} > /dev/ttyS0 || true\n'
                     f'  fi'
                 )
             mount_lines.append('  unset DAV_PASS\nfi')

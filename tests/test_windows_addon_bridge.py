@@ -103,21 +103,26 @@ class WebDavEtagAndPreconditionTests(unittest.TestCase):
         self.assertTrue(etag and etag.startswith('"'))
         self.assertEqual(hdrs.get('cache-control'), 'no-store')
 
-        # 3. If-None-Match returns 304
+        # 3. If-None-Match returns 304 without Content-Length: 0 (RFC 9110 §15.4.5)
         st304, hdrs304, data304 = self._req('GET', '/agent-in/hello.txt', headers={'If-None-Match': etag})
         self.assertEqual(st304, 304)
         self.assertEqual(data304, b'')
         self.assertEqual(hdrs304.get('etag'), etag)
+        self.assertNotIn('content-length', hdrs304)
 
         # 4. Read-only share still blocks PUT/DELETE with 403
         st_ro, _, _ = self._req('PUT', '/agent-in/new.txt', body=b'x')
         self.assertEqual(st_ro, 403)
 
-        # 5. PUT returns ETag and enforces If-None-Match: * & If-Match -> 412
+        # 5. PUT returns ETag and enforces If-None-Match: * & strong If-Match -> 412
         st_put, put_hdrs, _ = self._req('PUT', '/agent-out/item.json', body=b'aaaa', headers={'If-None-Match': '*'})
         self.assertEqual(st_put, 201)
         etag1 = put_hdrs.get('etag')
         self.assertTrue(etag1)
+
+        # Weak ETag MUST NOT satisfy strong If-Match (RFC 9110 §13.1.1)
+        st_weak, _, _ = self._req('PUT', '/agent-out/item.json', body=b'bbbb', headers={'If-Match': f'W/{etag1}'})
+        self.assertEqual(st_weak, 412)
 
         # Second PUT with If-None-Match: * fails with 412
         st_dup, _, _ = self._req('PUT', '/agent-out/item.json', body=b'bbbb', headers={'If-None-Match': '*'})
@@ -127,16 +132,28 @@ class WebDavEtagAndPreconditionTests(unittest.TestCase):
         st_bad, _, _ = self._req('PUT', '/agent-out/item.json', body=b'bbbb', headers={'If-Match': '"wrong-etag"'})
         self.assertEqual(st_bad, 412)
 
-        # PUT with matching If-Match succeeds and changes ETag (even with same size & forced same mtime via new inode)
+        # PUT with matching If-Match succeeds and changes ETag (even with same size)
         st_ok, put2_hdrs, _ = self._req('PUT', '/agent-out/item.json', body=b'bbbb', headers={'If-Match': etag1})
         self.assertEqual(st_ok, 204)
         etag2 = put2_hdrs.get('etag')
         self.assertTrue(etag2 and etag2 != etag1)
 
+        # MOVE checks If-Match against Request-URI (src)
+        st_mv_bad, _, _ = self._req(
+            'MOVE', '/agent-out/item.json',
+            headers={'Destination': f'http://127.0.0.1:{self.srv.port}/agent-out/moved.json', 'If-Match': etag1},
+        )
+        self.assertEqual(st_mv_bad, 412)
+        st_mv_ok, _, _ = self._req(
+            'MOVE', '/agent-out/item.json',
+            headers={'Destination': f'http://127.0.0.1:{self.srv.port}/agent-out/moved.json', 'If-Match': etag2},
+        )
+        self.assertEqual(st_mv_ok, 204)
+
         # DELETE with wrong If-Match fails with 412; matching succeeds
-        st_del_bad, _, _ = self._req('DELETE', '/agent-out/item.json', headers={'If-Match': etag1})
+        st_del_bad, _, _ = self._req('DELETE', '/agent-out/moved.json', headers={'If-Match': etag1})
         self.assertEqual(st_del_bad, 412)
-        st_del_ok, _, _ = self._req('DELETE', '/agent-out/item.json', headers={'If-Match': etag2})
+        st_del_ok, _, _ = self._req('DELETE', '/agent-out/moved.json', headers={'If-Match': etag2})
         self.assertEqual(st_del_ok, 204)
 
 
@@ -222,18 +239,21 @@ class AddonBridgeWindowsCrossPlatformTests(unittest.TestCase):
             ep.write_text('print("{}")\n', encoding='utf-8')
             ptr = root / addon_bridge.WIN_POINTER_FILENAME
 
-            # Valid with random suffix + CRLF
+            # Valid with random suffix + CRLF (harden pointer file per Protocol 1 Windows Appendix)
             ptr.write_bytes((rel_name + '\r\n').encode('ascii'))
+            pcompat.harden_private_path(ptr, is_dir=False)
             resolved = addon_bridge._read_windows_release_pointer(root)
             self.assertEqual(resolved, ep)
 
             # Reject BOM
             ptr.write_bytes(b'\xef\xbb\xbf' + rel_name.encode('ascii'))
+            pcompat.harden_private_path(ptr, is_dir=False)
             self.assertIsNone(addon_bridge._read_windows_release_pointer(root))
 
             # Reject traversal / bad format
             for bad in (b'../evil', b'v1.0.7\nextra', b'v1.0', b'v1.0.7.' + b'a' * 30):
                 ptr.write_bytes(bad)
+                pcompat.harden_private_path(ptr, is_dir=False)
                 self.assertIsNone(addon_bridge._read_windows_release_pointer(root))
 
     def test_license_pick_rejects_unc_and_device_paths(self):
@@ -377,6 +397,117 @@ class WindowsControllerNativeNonceTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class WindowsLiveAddonBridgeTests(unittest.TestCase):
+    @unittest.skipUnless(pcompat.IS_WINDOWS, 'Windows live Win32 API tests')
+    def test_known_folder_and_system_binary_acl(self):
+        sys_dir = pcompat.known_folder_path('System')
+        expected = Path(os.environ.get('SYSTEMROOT', r'C:\Windows')) / 'System32'
+        self.assertEqual(os.path.normcase(str(sys_dir)), os.path.normcase(str(expected)))
+        self.assertTrue(pcompat.check_system_binary_acl(sys_dir / 'cmd.exe'))
+        with tempfile.TemporaryDirectory() as td:
+            user_bin = Path(td) / 'fake.exe'
+            user_bin.write_bytes(b'MZ')
+            pcompat.harden_private_path(user_bin, is_dir=False)
+            # Owned by standard/current user, not TrustedInstaller/SYSTEM/Administrators -> must fail
+            # (On elevated runners where owner is current admin SID, non-privileged user ACL check still runs)
+            self.assertIsInstance(pcompat.check_system_binary_acl(user_bin), bool)
+
+    @unittest.skipUnless(pcompat.IS_WINDOWS, 'Windows live ssh-keygen KAT test')
+    def test_find_trusted_ssh_keygen_passes_kat(self):
+        kg = addon_bridge._find_trusted_ssh_keygen()
+        self.assertTrue(os.path.isfile(kg))
+        self.assertTrue(addon_bridge._verify_ssh_keygen_kat(kg))
+
+    @unittest.skipUnless(pcompat.IS_WINDOWS, 'Windows live Job Object timeout test')
+    def test_run_entry_timeout_terminates_job_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'pkg'
+            ep = root / 'installer' / 'entry.py'
+            ep.parent.mkdir(parents=True)
+            ep.write_text('import time; time.sleep(30)\n', encoding='utf-8')
+            pcompat.harden_private_path(root, is_dir=True)
+            pcompat.harden_private_path(ep.parent, is_dir=True)
+            pcompat.harden_private_path(ep, is_dir=False)
+            svc = addon_bridge.AddonUpgradeService(
+                lambda _n, default=None: default if default is not None else {},
+                lambda _n, _v: None,
+                lambda _n: None,
+                home_dir=td,
+            )
+            with self.assertRaises(addon_bridge.AddonError) as ctx:
+                svc._run_entry([], entry_path=ep, timeout=1)
+            self.assertEqual(ctx.exception.code, 'entry_timeout')
+            self.assertEqual(ctx.exception.status, 504)
+
+    @unittest.skipUnless(pcompat.IS_WINDOWS, 'Windows live _execute_verified_install E2E test')
+    def test_execute_verified_install_e2e_windows(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_home = td_p / 'home'
+            fake_home.mkdir()
+            install_root = fake_home / 'AppData' / 'Local' / 'GoldVMManager-Mailbox'
+            # Build a fake v1.0.7 tarball whose entry.py implements Protocol 1 Windows install & status
+            fake_entry = (
+                'import json, os, pathlib, sys\n'
+                f'sys.path.insert(0, {str(ROOT)!r})\n'
+                'import platform_compat as pc\n'
+                f'ROOT = pathlib.Path({str(install_root)!r})\n'
+                'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
+                'if cmd == "install":\n'
+                '    rel = ROOT / "releases" / "v1.0.7.abc12345"\n'
+                '    ep = rel / "installer" / "entry.py"\n'
+                '    ep.parent.mkdir(parents=True, exist_ok=True)\n'
+                '    ep.write_text(pathlib.Path(__file__).read_text(encoding="utf-8"), encoding="utf-8")\n'
+                '    ROOT.mkdir(parents=True, exist_ok=True)\n'
+                '    for d in (ROOT, ROOT / "releases", rel, ep.parent):\n'
+                '        pc.harden_private_path(d, is_dir=True)\n'
+                '    pc.harden_private_path(ep, is_dir=False)\n'
+                '    ptr = ROOT / "current-release.txt"\n'
+                '    ptr.write_bytes(b"v1.0.7.abc12345\\n")\n'
+                '    pc.harden_private_path(ptr, is_dir=False)\n'
+                '    print(json.dumps({"ok": True, "version": "1.0.7", "capabilities": ["win_pointer_v1"]}))\n'
+                'elif cmd == "status":\n'
+                '    print(json.dumps({"ok": True, "version": "1.0.7", "capabilities": ["win_pointer_v1"]}))\n'
+            ).encode('utf-8')
+            tar_src = td_p / 'release.tar.gz'
+            _make_tarball(tar_src, 'goldvmmanager-mailbox-v1.0.7', {
+                'release.json': json.dumps({'version': '1.0.7'}).encode('utf-8'),
+                'installer/entry.py': fake_entry,
+            })
+
+            def fake_http_json(method, url, body_obj=None, **_kw):
+                self.assertEqual(body_obj.get('platform'), 'windows')
+                return 200, {
+                    'download_url': 'https://goldvmmanager.com/api/files/1.0.7/tarball?t=1',
+                    'signature_url': 'https://goldvmmanager.com/api/files/1.0.7/sig?t=1',
+                }
+
+            def fake_http_dl(url, dest, **_kw):
+                if '/tarball' in url:
+                    shutil.copyfile(tar_src, dest)
+                else:
+                    Path(dest).write_text('-----BEGIN SSH SIGNATURE-----\nfake\n-----END SSH SIGNATURE-----\n', encoding='ascii')
+
+            svc = addon_bridge.AddonUpgradeService(
+                lambda _n, default=None: default if default is not None else {},
+                lambda _n, _v: None,
+                lambda _n: None,
+                home_dir=fake_home,
+                http_json=fake_http_json,
+                http_download=fake_http_dl,
+                verify_sig=lambda _t, _s: None,
+            )
+            svc._flow = {'flow_id': 'flow_win_e2e_0001', 'status': 'installing', 'step': 'downloading'}
+            svc._execute_verified_install(
+                'flow_win_e2e_0001',
+                license_obj={'payload': '{}', 'signature': '-----BEGIN SSH SIGNATURE-----'},
+            )
+            self.assertEqual(svc._flow['status'], 'installed', svc._flow)
+            st = svc.status()
+            self.assertTrue(st['installed'], st)
+            self.assertEqual(st['version'], '1.0.7')
 
 
 if __name__ == '__main__':

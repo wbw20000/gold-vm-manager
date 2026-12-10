@@ -49,8 +49,8 @@ def _format_etag(st: os.stat_result) -> str:
     return f'"{st.st_ino:x}-{st.st_mtime_ns:x}-{st.st_size:x}"'
 
 
-def _etag_list_matches(header_val: str | None, current_etag: str | None) -> bool:
-    """Return True if an If-Match / If-None-Match header matches current_etag."""
+def _etag_list_matches(header_val: str | None, current_etag: str | None, *, strong: bool = False) -> bool:
+    """Return True if an If-Match (strong=True) / If-None-Match (strong=False) header matches current_etag."""
     if not header_val:
         return False
     raw = header_val.strip()
@@ -58,9 +58,13 @@ def _etag_list_matches(header_val: str | None, current_etag: str | None) -> bool
         return current_etag is not None
     if current_etag is None:
         return False
+    if strong and current_etag.startswith('W/'):
+        return False
     for token in raw.split(','):
         t = token.strip()
         if t.startswith('W/'):
+            if strong:
+                continue
             t = t[2:].strip()
         if t == current_etag:
             return True
@@ -304,7 +308,7 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         self._send_bytes(207, 'application/xml; charset=utf-8', xml_body)
 
     def _check_write_preconditions(self, target: Path) -> bool:
-        """Enforce RFC 9110 If-Match / If-None-Match on mutating requests (412 on mismatch)."""
+        """Enforce RFC 9110 If-Match (strong) / If-None-Match (weak) on mutating requests (412 on mismatch)."""
         if_match = self.headers.get('If-Match')
         if_none_match = self.headers.get('If-None-Match')
         if not if_match and not if_none_match:
@@ -315,10 +319,10 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
                 cur_etag = _format_etag(target.stat())
             except OSError:
                 cur_etag = None
-        if if_match and not _etag_list_matches(if_match, cur_etag):
+        if if_match and not _etag_list_matches(if_match, cur_etag, strong=True):
             self._send_empty(412)
             return False
-        if if_none_match and _etag_list_matches(if_none_match, cur_etag):
+        if if_none_match and _etag_list_matches(if_none_match, cur_etag, strong=False):
             self._send_empty(412)
             return False
         return True
@@ -338,12 +342,16 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
             self._send_empty(404)
             return
         try:
-            st = target.stat()
-            etag = _format_etag(st)
-            if _etag_list_matches(self.headers.get('If-None-Match'), etag):
-                self._send_empty(304, {'ETag': etag, 'Cache-Control': 'no-store'})
-                return
-            if self.command == 'HEAD':
+            with target.open('rb') as fin:
+                st = os.fstat(fin.fileno())
+                etag = _format_etag(st)
+                if _etag_list_matches(self.headers.get('If-None-Match'), etag, strong=False):
+                    # RFC 9110 §15.4.5: 304 must not send misleading Content-Length: 0.
+                    self.send_response(304)
+                    self.send_header('ETag', etag)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/octet-stream')
                 self.send_header('Content-Length', str(st.st_size))
@@ -351,15 +359,7 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
                 self.send_header('ETag', etag)
                 self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
-            else:
-                with target.open('rb') as fin:
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/octet-stream')
-                    self.send_header('Content-Length', str(st.st_size))
-                    self.send_header('Last-Modified', formatdate(st.st_mtime, usegmt=True))
-                    self.send_header('ETag', etag)
-                    self.send_header('Cache-Control', 'no-store')
-                    self.end_headers()
+                if self.command != 'HEAD':
                     while True:
                         chunk = fin.read(65536)
                         if not chunk:
@@ -579,7 +579,8 @@ class _ShareWebDAVHandler(BaseHTTPRequestHandler):
         if pcompat.is_reparse_or_symlink(src) or pcompat.is_reparse_or_symlink(dst):
             self._send_empty(403)
             return
-        if not self._check_write_preconditions(dst):
+        # RFC 4918/9110: preconditions apply to Request-URI (src).
+        if not self._check_write_preconditions(src):
             return
         try:
             pcompat.safe_replace(src, dst)

@@ -290,8 +290,10 @@ def _verify_ssh_keygen_kat(exe_path):
         ok = False
     finally:
         _rmtree_safe(tmp)
-    with _KAT_CACHE_LOCK:
-        _KAT_VERIFIED_BINS[key] = ok
+    # L-7: Only cache positive KAT results so transient AV scan timeouts don't permanently brick the process.
+    if ok:
+        with _KAT_CACHE_LOCK:
+            _KAT_VERIFIED_BINS[key] = True
     return ok
 
 
@@ -341,7 +343,13 @@ def validate_license_object(doc):
 
 
 def read_regular_license_file(path_str):
-    """Read a user-selected .gvmlic file safely with nofollow + O_BINARY + fstat."""
+    """Read a user-selected .gvmlic file safely with component-wise nofollow + O_BINARY + fstat.
+
+    Note: user-picked `.gvmlic` files typically reside in `~/Downloads` (whose default NTFS ACL
+    inherits Administrators alongside the current user), so Windows validates local drive + zero
+    intermediate reparse points + safe component names + nlink==1 rather than SE_DACL_PROTECTED;
+    authenticity is enforced cryptographically via Ed25519 SSHSIG verification.
+    """
     if type(path_str) is not str or not path_str.strip():
         raise AddonError('invalid_license_file', '无法读取有效的 .gvmlic 许可证文件', 400)
     if not pcompat.is_local_drive_path(path_str):
@@ -349,7 +357,20 @@ def read_regular_license_file(path_str):
     p = Path(path_str)
     if not p.is_absolute() or p.suffix.lower() != '.gvmlic':
         raise AddonError('invalid_license_file', '无法读取有效的 .gvmlic 许可证文件', 400)
-    if pcompat.is_reparse_or_symlink(p):
+    # L-6: Check every path component from drive/root downward BEFORE touching the leaf to prevent
+    # intermediate directory symlinks from triggering SMB/NTLM auth or reaching reserved device names.
+    if pcompat.IS_WINDOWS:
+        parts = p.parts
+        if len(parts) < 2:
+            raise AddonError('invalid_license_file', '无法读取有效的 .gvmlic 许可证文件', 400)
+        cur = Path(parts[0])
+        for seg in parts[1:]:
+            if not pcompat.is_safe_windows_component(seg):
+                raise AddonError('invalid_license_file', '许可证路径包含不安全的 Windows 文件名', 400)
+            cur = cur / seg
+            if pcompat.is_reparse_or_symlink(cur):
+                raise AddonError('invalid_license_file', '拒绝包含符号链接或重解析点的许可证路径', 400)
+    elif pcompat.is_reparse_or_symlink(p):
         raise AddonError('invalid_license_file', '无法读取有效的 .gvmlic 许可证文件', 400)
     flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
@@ -418,7 +439,8 @@ def verify_release_signature(
                 os.chmod(rev_path, 0o400)
             cmd.extend(['-r', rev_path])
         kw = pcompat.popen_hidden_kwargs() if pcompat.IS_WINDOWS else {}
-        with open(tarball_path, 'rb') as tf:
+        tfd = pcompat.open_nofollow(Path(tarball_path), os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0))
+        with os.fdopen(tfd, 'rb') as tf:
             proc = subprocess.run(
                 cmd,
                 stdin=tf,
@@ -583,6 +605,12 @@ def safe_extract_and_check(
     entry_py = os.path.join(root_dir, 'installer', 'entry.py')
     if not os.path.isfile(entry_py) or pcompat.is_reparse_or_symlink(Path(entry_py)):
         raise AddonError('unsupported_archive', '发布包缺少协议 v1 统一安装入口', 502)
+    # H-1: Harden extracted root_dir, installer/, and entry.py with protected DACL on Windows
+    # so _run_entry(entry_path=entry_py, stop_at=root_dir) passes SE_DACL_PROTECTED cleanly.
+    if pcompat.IS_WINDOWS:
+        pcompat.harden_private_path(Path(root_dir), is_dir=True)
+        pcompat.harden_private_path(Path(root_dir) / 'installer', is_dir=True)
+        pcompat.harden_private_path(Path(entry_py), is_dir=False)
     return root_dir, rel_ver
 
 
@@ -1175,8 +1203,9 @@ class AddonUpgradeService:
         env = minimal_env(home=self.home_dir)
         if pcompat.IS_WINDOWS:
             cmd = [sys.executable, '-I', '-X', 'utf8', '-B', str(ep)] + list(args)
-            job = pcompat.WindowsJobObject()
+            job = None
             try:
+                job = pcompat.WindowsJobObject()
                 proc_obj = pcompat.popen_in_job(
                     cmd,
                     job,
@@ -1189,7 +1218,7 @@ class AddonUpgradeService:
                 try:
                     raw_out, _ = proc_obj.communicate(timeout=timeout)
                 except subprocess.TimeoutExpired:
-                    job.terminate()
+                    job.terminate_all()
                     try:
                         proc_obj.communicate(timeout=3)
                     except Exception:
@@ -1201,7 +1230,8 @@ class AddonUpgradeService:
             except OSError:
                 raise AddonError('entry_exec_failed', '无法启动扩展入口程序', 500) from None
             finally:
-                job.close()
+                if job is not None:
+                    job.close()
         else:
             try:
                 proc = subprocess.run(
@@ -1281,7 +1311,9 @@ class AddonUpgradeService:
                     rc, doc = self._run_entry(['status', '--protocol', '1', '--json'], timeout=5)
                     if rc == 0 and doc.get('ok'):
                         cand_info = _sanitize_status_payload(doc)
-                        if not pcompat.IS_WINDOWS or WIN_CAPABILITY_POINTER in cand_info.get('capabilities', []):
+                        if pcompat.IS_WINDOWS and WIN_CAPABILITY_POINTER not in cand_info.get('capabilities', []):
+                            entry_info = {'error_code': 'windows_protocol_unsupported'}
+                        else:
                             installed = True
                             entry_info = cand_info
                 except Exception:
@@ -1313,7 +1345,7 @@ class AddonUpgradeService:
                 self._flow['checkout_url'] = None
                 self._poll_stop.set()
             flow_pub = self._public_flow()
-        return {
+        out = {
             'ok': True,
             'supported': True,
             'platform': 'windows' if pcompat.IS_WINDOWS else 'macos',
@@ -1332,6 +1364,9 @@ class AddonUpgradeService:
             'privacy_url': self.api_base + '/privacy.html',
             'site_url': self.api_base,
         }
+        if entry_info.get('error_code'):
+            out['error_code'] = entry_info['error_code']
+        return out
 
     def set_hidden(self, hidden):
         with self.lock:

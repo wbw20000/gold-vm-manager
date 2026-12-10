@@ -615,12 +615,13 @@ def known_folder_path(folder_name: str) -> Path:
     guid = _GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*tail))
     out_ptr = wintypes.LPWSTR()
     hr = _shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out_ptr))
-    if hr != 0 or not out_ptr.value:
-        raise OSError(f'SHGetKnownFolderPath({folder_name}) failed: 0x{hr & 0xFFFFFFFF:08x}')
     try:
+        if hr != 0 or not out_ptr.value:
+            raise OSError(f'SHGetKnownFolderPath({folder_name}) failed: 0x{hr & 0xFFFFFFFF:08x}')
         return Path(str(out_ptr.value))
     finally:
-        _ole32.CoTaskMemFree(out_ptr)
+        if out_ptr.value:
+            _ole32.CoTaskMemFree(out_ptr)
 
 
 def check_system_binary_acl(path: Path) -> bool:
@@ -695,13 +696,18 @@ def check_system_binary_acl(path: Path) -> bool:
                 if acl_size.AceCount == 0:
                     return False
                 sid_offset = _ACCESS_ALLOWED_ACE.SidStart.offset
+                # Only explicit DENY / AUDIT / ALARM / MANDATORY_LABEL ACE types are non-granting.
+                NON_GRANT_ACE_TYPES = frozenset({1, 2, 3, 6, 7, 8, 10, 12, 14, 16, 17, 18, 19, 20})
                 for idx in range(acl_size.AceCount):
                     ace_ptr = ctypes.c_void_p()
                     if not _advapi32.GetAce(dacl, idx, ctypes.byref(ace_ptr)):
                         return False
                     hdr = _ACE_HEADER.from_address(ace_ptr.value)
-                    if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE:
+                    if hdr.AceType in NON_GRANT_ACE_TYPES:
                         continue
+                    # Fail-closed on any non-standard granting ACE (e.g. OBJECT=5, CALLBACK=9, CALLBACK_OBJECT=11).
+                    if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE:
+                        return False
                     ace = _ACCESS_ALLOWED_ACE.from_address(ace_ptr.value)
                     if not (ace.Mask & WRITE_BITS):
                         continue

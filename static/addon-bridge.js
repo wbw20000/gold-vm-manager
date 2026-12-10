@@ -173,6 +173,13 @@
           $('flow-recover-btn').hidden = Boolean(!st.pending_order);
           stopPoll();
         }
+      } else if (!st.installed && st.error_code === 'windows_protocol_unsupported') {
+        flowBox.hidden = false;
+        $('flow-text').textContent = '检测到旧版扩展（不支持 Windows 协议），请使用新版许可证或在线重新安装以升级至支持 Windows 的版本。';
+        $('flow-cancel-btn').hidden = true;
+        $('flow-reopen-btn').hidden = true;
+        $('flow-recover-btn').hidden = Boolean(!st.pending_order);
+        stopPoll();
       } else {
         flowBox.hidden = true;
         stopPoll();

@@ -173,7 +173,8 @@ class Davfs2LauncherScriptTests(unittest.TestCase):
             'dir_refresh 1',
             'file_refresh 1',
             'use_proxy 0',
-            'timeout 3 mount -t davfs',
+            'timeout "$_gvm_to" mount -t davfs',
+            '/proc/$_gvm_pid/comm',
             'if mountpoint -q ',
             '/var/run/mount.davfs/mnt-shared-agent-in.pid',
             '/var/run/mount.davfs/mnt-shared-agent-out.pid',
@@ -422,13 +423,26 @@ class WindowsLiveAddonBridgeTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(kg))
         self.assertTrue(addon_bridge._verify_ssh_keygen_kat(kg))
 
+    def test_frontend_handles_windows_protocol_unsupported(self):
+        js = (ROOT / 'static' / 'addon-bridge.js').read_text(encoding='utf-8')
+        self.assertIn('windows_protocol_unsupported', js)
+
     @unittest.skipUnless(pcompat.IS_WINDOWS, 'Windows live Job Object timeout test')
     def test_run_entry_timeout_terminates_job_cleanly(self):
+        import ctypes
+        import time as _time
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / 'pkg'
             ep = root / 'installer' / 'entry.py'
+            pid_file = Path(td) / 'grandchild.pid'
             ep.parent.mkdir(parents=True)
-            ep.write_text('import time; time.sleep(30)\n', encoding='utf-8')
+            ep.write_text(
+                'import subprocess, sys, time\n'
+                f'p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+                f'open({str(pid_file)!r}, "w").write(str(p.pid))\n'
+                'time.sleep(30)\n',
+                encoding='utf-8',
+            )
             pcompat.harden_private_path(root, is_dir=True)
             pcompat.harden_private_path(ep.parent, is_dir=True)
             pcompat.harden_private_path(ep, is_dir=False)
@@ -439,9 +453,24 @@ class WindowsLiveAddonBridgeTests(unittest.TestCase):
                 home_dir=td,
             )
             with self.assertRaises(addon_bridge.AddonError) as ctx:
-                svc._run_entry([], entry_path=ep, timeout=1)
+                svc._run_entry([], entry_path=ep, timeout=2)
             self.assertEqual(ctx.exception.code, 'entry_timeout')
             self.assertEqual(ctx.exception.status, 504)
+            # Verify grandchild process in Job Object was also terminated
+            self.assertTrue(pid_file.exists())
+            gc_pid = int(pid_file.read_text(encoding='utf-8').strip())
+            _time.sleep(0.2)
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            SYNCHRONIZE = 0x00100000
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, gc_pid)
+            if h:
+                try:
+                    ec = ctypes.c_ulong(0)
+                    ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(ec))
+                    self.assertTrue(ok)
+                    self.assertNotEqual(ec.value, 259)  # STILL_ACTIVE
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(h)
 
     @unittest.skipUnless(pcompat.IS_WINDOWS, 'Windows live _execute_verified_install E2E test')
     def test_execute_verified_install_e2e_windows(self):

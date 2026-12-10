@@ -176,7 +176,11 @@ def verify_windows_closure(root: Path = ROOT) -> dict[str, bytes]:
                     raise RuntimeError(f'{rel} uses forbidden dynamic import_module()')
             if isinstance(node, ast.Import):
                 mods = [alias.name.split('.')[0] for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
+            elif isinstance(node, ast.ImportFrom):
+                if rel == 'addon_bridge.py' and (node.level or 0) > 0:
+                    raise RuntimeError(f'addon_bridge.py relative import is forbidden (level={node.level})')
+                if not node.module:
+                    continue
                 mods = [node.module.split('.')[0]]
             else:
                 continue
@@ -191,7 +195,8 @@ def verify_windows_closure(root: Path = ROOT) -> dict[str, bytes]:
                     continue
                 if (root / f'{mod}.py').exists() and f'{mod}.py' not in py_set:
                     raise RuntimeError(f'Incomplete Windows Python closure: {rel} imports {mod}.py')
-                if rel == 'addon_bridge.py' and (root / f'{mod}.py').exists() and mod not in {'diagnostics', 'platform_compat'}:
+                is_local = (root / f'{mod}.py').exists() or (root / mod).is_dir()
+                if rel == 'addon_bridge.py' and is_local and mod not in {'diagnostics', 'platform_compat'}:
                     raise RuntimeError(f'addon_bridge.py local import {mod!r} violates strict allowlist')
     return snapshot
 

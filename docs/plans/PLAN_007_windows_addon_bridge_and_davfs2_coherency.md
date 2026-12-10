@@ -1,6 +1,6 @@
 # PLAN_007: Windows 可选扩展桥接（`addon_bridge` / WebView2）与 `davfs2` 共享目录一致性方案（v1.7.17）
 
-- **状态**：v2.0（已全面回应 `REVIEW_PLAN_007` 全部 4H / 9M / 8L，待复审）
+- **状态**：v2.1（`REVIEW_PLAN_007_v2_recheck` 判 `PASS_WITH_MINOR` 批准编码；已全部落实 3M/4L v2.1 勘误）
 - **目标版本**：`gold-vm-manager v1.7.17`（Build `32`）
 - **基准提交**：`origin/main`（`89ac6e4`，`v1.7.16`）
 - **适用范围**：仅开源底座 `gold-vm-manager`（严禁混入任何闭源实现、私有路径或内部代号）
@@ -75,7 +75,8 @@
      # END GOLD-VM-MANAGER DAVFS2
      ```
    - 挂载性能评估：`dir_refresh 1` 下客机每次轮询仅在超过 1 秒时触发一次深度 1 的 `PROPFIND`（`MAX_PROPFIND_ENTRIES = 10000`），回环 `127.0.0.1` 耗时 < 2ms，CPU 占用可忽略。
-   - **有界重试（最多 3 次，单共享总时长上限 10 秒）**：每次失败后执行 `mountpoint -q "/mnt/shared/$safe_name" || umount -l "/mnt/shared/$safe_name" 2>/dev/null || true` 并清理 `/var/run/mount.davfs/*.pid` 残留，再等待 1 秒重试；仅在 `mountpoint -q` 返回 0 时输出 `gold-share-mounted: <safe_name>`，3 次均失败输出 `gold-share-mount-failed: <safe_name>`（失败后仍立即推进 `GVM_SECRETS_CONSUMED` 弹出 `secrets.iso`，不推迟销毁）。
+   - **有界重试（最多 3 次，每次 `timeout 3` 硬上限）**：每次失败后执行 `if mountpoint -q "/mnt/shared/$safe_name"; then umount -l "/mnt/shared/$safe_name" 2>/dev/null || true; fi`，仅清理**该挂载点对应**的 pid 文件（按 `davfs2` 命名规则 `/var/run/mount.davfs/mnt-shared-${safe_name}.pid`，绝不用 `*.pid` 通配符误删其他共享），再等待 1 秒重试；仅在 `mountpoint -q` 返回 0 时输出 `gold-share-mounted: <safe_name>`，3 次均失败输出 `gold-share-mount-failed: <safe_name>`（失败后仍立即推进 `GVM_SECRETS_CONSUMED` 弹出 `secrets.iso`，不推迟销毁）。
+   - 说明（412 行为）：当 `PUT` 因 `If-Match` 不匹配返回 `412` 时，`davfs2` 客户端会将冲突的本地缓存文件移入客机挂载点 `lost+found` 目录，由发版前真机验证覆盖该并发覆写用例。
    - 宿主机 `debian_launcher.py` 扫描 `serial.log` 时：仅接受属于当前 VM `enabled_shares` 已知 `safe_name` 白名单的失败标记，去重且最多记录 16 条，写入 `status.json` 的 `share_mount_failures` 字段。
 
 ### 2.3 Protocol 1 Windows 契约附录（开源 `addon_bridge` ↔ 扩展 `entry.py` 共用规范）
@@ -84,10 +85,10 @@
    - 位置：`<install_root>\current-release.txt`；
    - 编码：纯 ASCII、**无 BOM**、长度 ≤ 64 字节、可选单个结尾 `\n` 或 `\r\n`、正文去换行后严格匹配 `^v[0-9]+\.[0-9]+\.[0-9]+(\.[A-Za-z0-9_]{6,16})?$`；
    - 写入义务（由扩展 `entry.py install --protocol 1` 履行）：在 `<install_root>` 持排他锁下写入同目录临时文件 → `flush` + `os.fsync` → `os.replace` 原子覆盖，文件硬链接数 `nlink == 1`；
-   - 读取义务（由开源 `addon_bridge.py` 履行）：经 `pcompat.open_nofollow()`（`O_BINARY`）打开并 `fstat` 校验常规文件、`st_nlink == 1`、≤ 64 字节、逐段无重解析点、所有段通过 `pcompat.verify_windows_owner()`，再定位 `<install_root>\releases\<rel_dir>\installer\entry.py`。
-3. **目录 ACL 收紧义务**：扩展 `entry.py install` 在 Windows 上必须对 `<install_root>` 及其子目录执行与 `pcompat.harden_private_path()` 等价的受保护 DACL 收紧（Owner == 当前用户 SID、`SE_DACL_PROTECTED`、ACE 仅限当前用户与 `SYSTEM`）。
+   - 读取义务（由开源 `addon_bridge.py` 履行）：经 `pcompat.open_nofollow()`（`O_BINARY`）打开并 `fstat` 校验常规文件、`st_nlink == 1`、≤ 64 字节、逐段无重解析点：`install_root` 要求 `pcompat.verify_windows_owner(..., require_protected=True)`（必须含 `SE_DACL_PROTECTED`），其下各子目录、指针文件与 `entry.py` 使用 `verify_windows_owner(..., require_protected=False)`（仍严格要求 Owner == 当前用户 SID、ACE 仅限当前用户与 `SYSTEM`、文件 `nlink == 1`、无重解析点，避免 NTFS 合法继承子对象误报）。
+3. **目录与文件 ACL 收紧义务**：扩展 `entry.py install` 在 Windows 上必须对 `<install_root>` 执行受保护 DACL 收紧（`SE_DACL_PROTECTED`，Owner == 当前用户 SID，ACE 仅限当前用户与 `SYSTEM`），并对 `current-release.txt` 临时文件（`os.replace` 前）及 `entry.py` 同样收紧权限。
 4. **能力协商与安装后自检**：
-   - 扩展 `entry.py install` / `status` 返回 JSON 新增 `capabilities: ["win_pointer_v1"]`；
+   - 扩展 `entry.py install` / `status` 返回 JSON 新增 `capabilities: ["win_pointer_v1"]`；Windows 下若响应缺少 `win_pointer_v1`，桥接方必须 fail-closed 返回 `windows_protocol_unsupported`；
    - `addon_bridge._execute_verified_install()` 在 `entry.py install` 返回成功后，**立即按 Windows 指针重新解析已安装 `entry.py`** 并校验其存在且有效；若解析失败返回 `entry_pointer_invalid`（绝不静默显示「未安装」）。
 5. **嵌入式 Python 模块隔离约定**：开源桥在 Windows 上以 `[sys.executable, '-I', '-X', 'utf8', '-B', str(ep), ...]` 调用 `entry.py`；扩展 `entry.py` 启动时必须将自身与版本根目录显式前置到 `sys.path`，绝不依赖底座 `app/` 目录内的任何模块。
 
@@ -114,9 +115,9 @@
 | 1 | 安装根（L40-41） | macOS 沿用 `home_dir / 'Library/Application Support/GoldVMManager-Mailbox'`；Windows 通过 `pcompat.known_folder_path('LocalAppData') / 'GoldVMManager-Mailbox'` 取得，若 `os.environ.get('LOCALAPPDATA')` 存在且与 KnownFolder 规范化后不一致则 fail-closed。 |
 | 2 | `minimal_env()`（L180-187） | Windows 保留 `SYSTEMROOT`、`WINDIR`、`COMSPEC`、`TEMP`、`TMP`、`LOCALAPPDATA`、`APPDATA`、`USERPROFILE`，设置 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`，`PATH` 限定 `%SYSTEMROOT%\System32;%SYSTEMROOT%;%SYSTEMROOT%\System32\OpenSSH`。 |
 | 3 | `read_regular_license_file()`（L208-247） | Windows 在任何 `lstat`/`open` 前拒绝 `\\`、`//`、设备路径，校验盘符为 `DRIVE_FIXED`/`DRIVE_REMOVABLE`（与 `runtime_shares._clean_path` 一致）；经 `pcompat.open_nofollow()`（`O_BINARY`）读取；调用 `pcompat.verify_windows_owner()`。 |
-| 4 | `verify_release_signature()`（L250-296） | 新增 `_find_trusted_ssh_keygen()`：macOS 固定 `/usr/bin/ssh-keygen`；Windows 仅按 `SHGetKnownFolderPath(FOLDERID_System)\OpenSSH\ssh-keygen.exe` 与 `SHGetKnownFolderPath(FOLDERID_ProgramFiles)\Git\usr\bin\ssh-keygen.exe` 探测（移除 `%LocalAppData%\Programs\Git`），要求 `pcompat.check_system_binary_acl()` 通过，并在首次启用时执行 **Known-Answer 正/反双自检**（内置固定测试密钥对 + 固定命名空间 `gvm-selftest-v1` 的合法签名必须 `rc == 0`、篡改 1 字节签名必须 `rc != 0`，任一不符返回 `ssh_keygen_untrusted`）。子进程附 `pcompat.popen_hidden_kwargs()`；临时目录立即 `pcompat.harden_private_path(tmp, is_dir=True)`；Windows 下不对临时文件 `os.chmod(0o400)`；`shutil.rmtree` 清理采用 3.9/3.12 兼容的 `onexc`/`onerror` 回调。 |
+| 4 | `verify_release_signature()`（L250-296） | 新增 `_find_trusted_ssh_keygen()`：macOS 固定 `/usr/bin/ssh-keygen`；Windows 仅按 `SHGetKnownFolderPath(FOLDERID_System)\OpenSSH\ssh-keygen.exe` 与 `SHGetKnownFolderPath(FOLDERID_ProgramFiles)\Git\usr\bin\ssh-keygen.exe` 探测（移除 `%LocalAppData%\Programs\Git`），要求 `pcompat.check_system_binary_acl()` 通过，并在首次启用时执行 **Known-Answer 正/反双自检**（内置固定测试密钥对 + 固定命名空间 `gvm-selftest-v1` 的合法签名必须 `rc == 0`、篡改 1 字节签名必须 `rc != 0`，任一不符返回 `ssh_keygen_untrusted`，同时覆盖 System32 与 Git 两种候选）。写入 `allowed_signers` 与 `revoked_keys` 统一使用 `open(..., 'w', encoding='ascii', newline='\n')` 防止 Windows 输出 CRLF；子进程附 `pcompat.popen_hidden_kwargs()`；临时目录立即 `pcompat.harden_private_path(tmp, is_dir=True)`；Windows 下不对临时文件 `os.chmod(0o400)`；`shutil.rmtree` 清理采用 3.9/3.12 兼容的 `onexc`/`onerror` 回调。 |
 | 5 | `safe_extract_and_check()`（L306-412） | **读取 tarball（L306）与写入解包文件（L392）全部经 `pcompat.open_nofollow()`（强制 `O_BINARY`）**；每段成员路径经 `pcompat.is_safe_windows_component()` 校验；Windows 下限制 `len(dest_real) + len(member_name) < 240`；逐段校验无重解析点。 |
-| 6 | `_check_owned_non_writable()`（L700-726） | POSIX 保留 `st_uid == os.getuid()` 且 `(st_mode & 0o022) == 0`；Windows 直接调用 `pcompat.verify_windows_owner(p, is_dir=p.is_dir())`（要求 Owner == 当前用户 SID、`SE_DACL_PROTECTED`、ACE 仅限当前用户与 `SYSTEM`，无任何 `Administrators` 例外）。 |
+| 6 | `_check_owned_non_writable()`（L700-726） | POSIX 保留 `st_uid == os.getuid()` 且 `(st_mode & 0o022) == 0`；Windows 直接调用 `pcompat.verify_windows_owner(p, is_dir=p.is_dir(), require_protected=is_root)`（对 `install_root` 强制要求 `SE_DACL_PROTECTED`，其下子孙对象校验 Owner == 当前用户 SID、ACE 仅限当前用户与 `SYSTEM`、文件 `nlink == 1`、无重解析点，无任何 `Administrators` 例外）。 |
 | 7 | `ep.is_symlink()`（L932, 1008） | 对 `install_root` → `releases` → `<rel_dir>` → `installer` → `entry.py` 及 `current-release.txt` 逐段检查 `pcompat.is_reparse_or_symlink()` 与 `_check_owned_non_writable()`。 |
 | 8 | `_run_entry()`（L939-947） | Windows 使用 `[sys.executable, '-I', '-X', 'utf8', '-B', str(ep)] + args`，使用 `pcompat.popen_in_job(...)`（含 `CREATE_NO_WINDOW`，超时时关闭 Job Object 整树回收子进程），UTF-8 解码 stdout/stderr。macOS 保持 `/usr/bin/python3 -I` 不变。 |
 | 9 | `_execute_verified_install()` 临时目录（L1412-1428） | `mkdtemp` 后立即 `pcompat.harden_private_path(tmp, is_dir=True)`；许可证暂存文件经 `pcompat.open_nofollow()`（`O_BINARY`）写入。 |
@@ -132,8 +133,8 @@
    - 取消 Windows 下 `addon_bridge = None` 屏蔽与 `/api/addon/*` 501 短路；
    - `_all_vm_shares_map()`（L352-375）对 `self.bases()` 加 `if not pcompat.IS_WINDOWS:` 守卫；
    - `addon_action()`（L444-445, 499-511）Windows 下拒绝 `vm_type == 'macos'`（返回 `400 unsupported_vm_type`）；
-   - `AddonUpgradeService.status()` 显式返回 `'supported': True, 'platform': 'windows' if pcompat.IS_WINDOWS else 'macos'`；
-   - **`POST /api/addon/license-pick` 原生壳独占防线（M-2）**：`bootstrap.py` 启动时额外生成一次性高熵 `native_nonce = secrets.token_urlsafe(24)`（经内部 `manager` 状态保存、**绝不出现在 URL `#token=` 或任何前端 HTML/JS 响应中**），仅在 `--emit-url` 握手输出行附加 `NATIVE_NONCE=<nonce>` 供原生壳（`Program.cs` / `NativeApp.swift`）内存读取；Windows 下 `POST /api/addon/license-pick` 强制校验 `X-Gold-Native-Nonce`（`hmac.compare_digest`）+ 路径盘符校验，杜绝页面脚本直接传入 UNC 触发 NTLM 泄露！（注：macOS 侧保持兼容，若未携带仅在 Windows 强制或双端逐步启用，确保既有 macOS 壳零破坏。）
+   - `addon_bridge.py:1032`（`AddonUpgradeService.status()`）显式返回 `'supported': True, 'platform': 'windows' if pcompat.IS_WINDOWS else 'macos'`；
+   - **`POST /api/addon/license-pick` 原生壳独占防线（M-2）**：由 **`manager.py` 控制器进程**在启动时生成**会话级** `native_nonce = secrets.token_urlsafe(24)`，与 `token` 一起写入经 `harden_private_path` 收紧的私有运行态文件（绝不出现在 URL `#token=` 或任何前端 HTML/JS 响应中）；`bootstrap.py` 通过 `running_info` 读取已有或新启动控制器的 `native_nonce`，**仅当调用方显式传 `--emit-native-nonce` 参数时**才在 stdout 第二行输出 `NATIVE_NONCE=<nonce>`（`Program.cs` 传该参数并按行解析，`NativeApp.swift` 本期不改、stdout 协议 100% 兼容）。服务端在 Windows 下强制校验 `X-Gold-Native-Nonce`（`hmac.compare_digest`）与 UNC/设备路径拒绝（主防线不依赖 nonce），macOS 端本期明确不强制 nonce 以确保既有 macOS 壳零破坏。
    - （注：`debian_delete()` L1285-1288 已具备 `self.addon.remove_vm_alias('debian:' + vm_id)`，解除 `self.addon = None` 后自动生效，无需额外改动。）
 2. `windows/build_windows_bundle.py` 与 `scripts/check_commercial_isolation.py`：
    - 将 `'addon_bridge.py'` 从 `MACOS_ONLY_MODULES` 移入 `WINDOWS_PYTHON_FILES`，并断言 `addon_bridge` 导入集合仅含标准库 + `diagnostics`/`platform_compat`；

@@ -661,8 +661,11 @@ def check_system_binary_acl(path: Path) -> bool:
         FILE_ATTRIBUTE_DIRECTORY = 0x10
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
             return False
-        if info.nNumberOfLinks != 1:
-            return False
+        # Do NOT require nNumberOfLinks == 1 for Windows system binaries:
+        # Windows WinSxS hard-links System32 binaries (cmd.exe, OpenSSH\ssh-keygen.exe, etc.)
+        # so nNumberOfLinks is legitimately >= 2. Creating a hard link on NTFS requires
+        # FILE_WRITE_ATTRIBUTES on the target, which non-privileged principals lack once
+        # Owner + DACL below are verified.
         owner_sid = ctypes.c_void_p()
         dacl = ctypes.c_void_p()
         sd = ctypes.c_void_p()

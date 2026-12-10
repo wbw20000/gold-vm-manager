@@ -406,13 +406,15 @@ class WindowsLiveAddonBridgeTests(unittest.TestCase):
         expected = Path(os.environ.get('SYSTEMROOT', r'C:\Windows')) / 'System32'
         self.assertEqual(os.path.normcase(str(sys_dir)), os.path.normcase(str(expected)))
         self.assertTrue(pcompat.check_system_binary_acl(sys_dir / 'cmd.exe'))
+        openssh_kg = sys_dir / 'OpenSSH' / 'ssh-keygen.exe'
+        if openssh_kg.is_file():
+            self.assertTrue(pcompat.check_system_binary_acl(openssh_kg))
         with tempfile.TemporaryDirectory() as td:
             user_bin = Path(td) / 'fake.exe'
             user_bin.write_bytes(b'MZ')
             pcompat.harden_private_path(user_bin, is_dir=False)
-            # Owned by standard/current user, not TrustedInstaller/SYSTEM/Administrators -> must fail
-            # (On elevated runners where owner is current admin SID, non-privileged user ACL check still runs)
-            self.assertIsInstance(pcompat.check_system_binary_acl(user_bin), bool)
+            # Owned by current user SID (S-1-5-21-...), not TrustedInstaller/SYSTEM/Administrators -> must fail
+            self.assertFalse(pcompat.check_system_binary_acl(user_bin))
 
     @unittest.skipUnless(pcompat.IS_WINDOWS, 'Windows live ssh-keygen KAT test')
     def test_find_trusted_ssh_keygen_passes_kat(self):

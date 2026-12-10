@@ -219,16 +219,17 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         self.assertIn('addon_pending.json', self.store)
 
         # Real ssh-keygen -Y verify with ephemeral keypair + rogue key + revocation list
+        ssh_kg = addon_bridge._find_trusted_ssh_keygen()
         k1 = self.tmp / 'k1'
         k2 = self.tmp / 'k2'
-        subprocess.run(['/usr/bin/ssh-keygen', '-t', 'ed25519', '-N', '', '-f', str(k1)], check=True, capture_output=True)
-        subprocess.run(['/usr/bin/ssh-keygen', '-t', 'ed25519', '-N', '', '-f', str(k2)], check=True, capture_output=True)
+        subprocess.run([ssh_kg, '-t', 'ed25519', '-N', '', '-f', str(k1)], check=True, capture_output=True)
+        subprocess.run([ssh_kg, '-t', 'ed25519', '-N', '', '-f', str(k2)], check=True, capture_output=True)
         pub1 = (self.tmp / 'k1.pub').read_text(encoding='utf-8').strip()
         pub2 = (self.tmp / 'k2.pub').read_text(encoding='utf-8').strip()
         payload_file = self.tmp / 'pkg.tar.gz'
         payload_file.write_bytes(b'test-signed-tarball-payload')
         subprocess.run(
-            ['/usr/bin/ssh-keygen', '-Y', 'sign', '-f', str(k1), '-n', addon_bridge.RELEASE_NAMESPACE, str(payload_file)],
+            [ssh_kg, '-Y', 'sign', '-f', str(k1), '-n', addon_bridge.RELEASE_NAMESPACE, str(payload_file)],
             check=True, capture_output=True,
         )
         sig_file = Path(str(payload_file) + '.sig')
@@ -248,7 +249,7 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
             return p
 
         # Positive extraction + strict_greater enforcement
-        def add_valid(tf, ver='1.0.2'):
+        def add_valid(tf, ver='1.0.7'):
             for rel, content in (
                 (f'goldvmmanager-mailbox-v{ver}/release.json', json.dumps({'version': ver}).encode('utf-8')),
                 (f'goldvmmanager-mailbox-v{ver}/installer/entry.py', b'print("ok")\n'),
@@ -258,12 +259,12 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
                 ti.mode = 0o644
                 tf.addfile(ti, io.BytesIO(content))
 
-        t_ok = build_tar('ok.tar.gz', lambda tf: add_valid(tf, '1.0.2'))
+        t_ok = build_tar('ok.tar.gz', lambda tf: add_valid(tf, '1.0.7'))
         root_dir, ver = addon_bridge.safe_extract_and_check(t_ok, self.tmp / 'ex_ok', min_version='1.0.1', strict_greater=True)
-        self.assertEqual(ver, '1.0.2')
+        self.assertEqual(ver, '1.0.7')
         self.assertTrue((Path(root_dir) / 'installer' / 'entry.py').is_file())
         with self.assertRaises(addon_bridge.AddonError) as ctx_eq:
-            addon_bridge.safe_extract_and_check(t_ok, self.tmp / 'ex_eq', min_version='1.0.2', strict_greater=True)
+            addon_bridge.safe_extract_and_check(t_ok, self.tmp / 'ex_eq', min_version='1.0.7', strict_greater=True)
         self.assertEqual(ctx_eq.exception.code, 'rollback_rejected')
 
         # Symlink, hardlink, setuid, traversal, case-insensitive duplicate, rollback
@@ -430,7 +431,7 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         def fake_run_entry(args, **_kw):
             calls.append(list(args))
             if args[0] == 'status':
-                return 0, {'ok': True, 'version': '1.0.5', 'capabilities': ['guest_release_v1'], 'guests': []}
+                return 0, {'ok': True, 'version': '1.0.7', 'capabilities': ['guest_release_v1', 'win_pointer_v1'], 'guests': []}
             if args[0] == 'guest-release':
                 if '--reason' in args and args[args.index('--reason') + 1] == 'unbind':
                     entered_release.set()
@@ -538,7 +539,8 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
             self.assertIn('debian:id1', self.store['addon_aliases.json']['aliases'])
 
         # 4. Legacy extension (status ok, guest_release_v1 absent)
-        with mock.patch.object(svc, '_run_entry', return_value=(0, {'ok': True, 'version': '1.0.4', 'capabilities': []})):
+        legacy_caps = ['win_pointer_v1'] if sys.platform == 'win32' else []
+        with mock.patch.object(svc, '_run_entry', return_value=(0, {'ok': True, 'version': '1.0.4', 'capabilities': legacy_caps})):
             with self.assertRaises(addon_bridge.AddonError) as ctx_leg_orph:
                 svc.release_orphan_guest('Orphan-1')
             self.assertEqual((ctx_leg_orph.exception.code, ctx_leg_orph.exception.status), ('legacy_extension_manual_slot_release', 409))
@@ -550,7 +552,7 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         self.store['addon_aliases.json'] = {'version': 1, 'aliases': {'debian:id1': 'vm1'}}
         def run_rc2(args, **_kw):
             if args[0] == 'status':
-                return 0, {'ok': True, 'capabilities': ['guest_release_v1', 'bad cap!']}
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1', 'win_pointer_v1', 'bad cap!']}
             return 2, {}
         with mock.patch.object(svc, '_run_entry', side_effect=run_rc2):
             with self.assertRaises(addon_bridge.AddonError) as ctx_rc2:
@@ -561,7 +563,7 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         # 6. Mandatory 7 fields validation + still_occupies_slot=True -> warning_code='slot_still_occupied'
         def run_missing_field(args, **_kw):
             if args[0] == 'status':
-                return 0, {'ok': True, 'capabilities': ['guest_release_v1']}
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1', 'win_pointer_v1']}
             return 0, {'ok': True, 'protocol': 1, 'guest': 'vm1', 'action': 'disabled'}  # missing counts & bool
         with mock.patch.object(svc, '_run_entry', side_effect=run_missing_field):
             with self.assertRaises(addon_bridge.AddonError) as ctx_bad7:
@@ -571,7 +573,7 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
 
         def run_still_occupied(args, **_kw):
             if args[0] == 'status':
-                return 0, {'ok': True, 'capabilities': ['guest_release_v1']}
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1', 'win_pointer_v1']}
             return 0, {
                 'ok': True, 'protocol': 1, 'guest': 'vm1', 'action': 'disabled',
                 'still_occupies_slot': True, 'occupied_count': 1, 'max_enabled_guests': 2,
@@ -594,7 +596,7 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         # (d) guest_limit_exceeded rebuilds sanitized details + orphaned_guests
         def run_limit(args, **_kw):
             if args[0] == 'status':
-                return 0, {'ok': True, 'capabilities': ['guest_release_v1'], 'guests': []}
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1', 'win_pointer_v1'], 'guests': []}
             if args[0] == 'bind-prepare':
                 return 1, {
                     'ok': False,
@@ -628,7 +630,7 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         def run_orphan(args, **_kw):
             orphan_calls.append(list(args))
             if args[0] == 'status':
-                return 0, {'ok': True, 'capabilities': ['guest_release_v1']}
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1', 'win_pointer_v1']}
             return 0, {
                 'ok': True, 'protocol': 1, 'guest': 'OldGuest_A', 'action': 'disabled',
                 'still_occupies_slot': False, 'occupied_count': 1, 'max_enabled_guests': 2,
@@ -646,7 +648,7 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         def run_del_timeout(args, **_kw):
             delete_calls.append(list(args))
             if args[0] == 'status':
-                return 0, {'ok': True, 'capabilities': ['guest_release_v1']}
+                return 0, {'ok': True, 'capabilities': ['guest_release_v1', 'win_pointer_v1']}
             raise addon_bridge.AddonError('entry_timeout', 'timed out', 504)
 
         with mock.patch.object(svc, '_run_entry', side_effect=run_del_timeout):

@@ -5,13 +5,17 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import unittest
 
 import addon_bridge
-import install_app
+if sys.platform != 'win32':
+    import install_app
+else:
+    install_app = None
 
 SYNTH_CHECKOUT_URL = 'https://www.creem.io/checkout/prod_TESTSYNTHETIC001/ch_TESTSYNTHETIC001'
 SYNTH_ORDER_ID = 'GVMUS000000000000100000001'
@@ -321,16 +325,22 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         with self.assertRaises(addon_bridge.AddonError):
             svc._consume_picked_license(pid)
 
-        # Symlink, hardlink (nlink > 1), wrong ext, oversized all produce unified error code
+        # Symlink (when permitted), hardlink (nlink > 1), wrong ext, oversized all produce unified error code
+        bad_list = []
         sym = self.tmp / 'link.gvmlic'
-        sym.symlink_to(real)
+        try:
+            sym.symlink_to(real)
+            bad_list.append(sym)
+        except OSError:
+            pass
         hl = self.tmp / 'hard.gvmlic'
         os.link(real, hl)
         wrong_ext = self.tmp / 'notlic.json'
         wrong_ext.write_text(real.read_text(encoding='utf-8'), encoding='utf-8')
         big = self.tmp / 'big.gvmlic'
         big.write_bytes(b'x' * (40 * 1024))
-        for bad in (sym, hl, wrong_ext, big):
+        bad_list.extend([hl, wrong_ext, big])
+        for bad in bad_list:
             with self.assertRaises(addon_bridge.AddonError) as ctx:
                 addon_bridge.read_regular_license_file(str(bad))
             self.assertEqual(ctx.exception.code, 'invalid_license_file')
@@ -397,10 +407,11 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
         src = (Path(__file__).resolve().parent.parent / 'addon_bridge.py').read_text(encoding='utf-8')
         for forbidden in ('/usr/bin/ssh ', 'sshpass', 'PRIVATE KEY', 'license.gvmlic', 'GoldMailboxes'):
             self.assertNotIn(forbidden, src)
-        snap = install_app.source_snapshot()
-        self.assertIn('addon_bridge.py', snap)
-        self.assertIn('static/addon-bridge.js', snap)
-        self.assertIn('static/addon-bridge.css', snap)
+        if install_app is not None:
+            snap = install_app.source_snapshot()
+            self.assertIn('addon_bridge.py', snap)
+            self.assertIn('static/addon-bridge.js', snap)
+            self.assertIn('static/addon-bridge.css', snap)
 
     def test_09_t005_1_aba_interleaving_and_bind_rollback(self):
         """T-005-1 (a) & (c): deterministic Event interleaving + bind_rollback on save_shares_fn failure."""

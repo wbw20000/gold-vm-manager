@@ -249,7 +249,7 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
             return p
 
         # Positive extraction + strict_greater enforcement
-        def add_valid(tf, ver='1.0.7'):
+        def add_valid(tf, ver='1.0.8'):
             for rel, content in (
                 (f'goldvmmanager-mailbox-v{ver}/release.json', json.dumps({'version': ver}).encode('utf-8')),
                 (f'goldvmmanager-mailbox-v{ver}/installer/entry.py', b'print("ok")\n'),
@@ -259,12 +259,12 @@ class TestAddonBridgeSecurityAndLogic(unittest.TestCase):
                 ti.mode = 0o644
                 tf.addfile(ti, io.BytesIO(content))
 
-        t_ok = build_tar('ok.tar.gz', lambda tf: add_valid(tf, '1.0.7'))
-        root_dir, ver = addon_bridge.safe_extract_and_check(t_ok, self.tmp / 'ex_ok', min_version='1.0.1', strict_greater=True)
-        self.assertEqual(ver, '1.0.7')
+        t_ok = build_tar('ok.tar.gz', lambda tf: add_valid(tf, '1.0.8'))
+        root_dir, ver = addon_bridge.safe_extract_and_check(t_ok, self.tmp / 'ex_ok', min_version='1.0.7', strict_greater=True)
+        self.assertEqual(ver, '1.0.8')
         self.assertTrue((Path(root_dir) / 'installer' / 'entry.py').is_file())
         with self.assertRaises(addon_bridge.AddonError) as ctx_eq:
-            addon_bridge.safe_extract_and_check(t_ok, self.tmp / 'ex_eq', min_version='1.0.7', strict_greater=True)
+            addon_bridge.safe_extract_and_check(t_ok, self.tmp / 'ex_eq', min_version='1.0.8', strict_greater=True)
         self.assertEqual(ctx_eq.exception.code, 'rollback_rejected')
 
         # Symlink, hardlink, setuid, traversal, case-insensitive duplicate, rollback

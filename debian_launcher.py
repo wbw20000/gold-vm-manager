@@ -441,7 +441,17 @@ mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
                 '  mkdir -p /etc/davfs2\n'
                 '  chmod 0700 /etc/davfs2\n'
                 '  touch /etc/davfs2/davfs2.conf\n'
-                '  grep -qxF "use_locks 0" /etc/davfs2/davfs2.conf || echo "use_locks 0" >> /etc/davfs2/davfs2.conf\n'
+                '  sed -i -E \'/^[[:space:]]*(use_locks|delay_upload|dir_refresh|file_refresh|use_proxy)[[:space:]]/d\' /etc/davfs2/davfs2.conf\n'
+                '  sed -i \'/^# BEGIN GOLD-VM-MANAGER DAVFS2$/,/^# END GOLD-VM-MANAGER DAVFS2$/d\' /etc/davfs2/davfs2.conf\n'
+                '  cat >> /etc/davfs2/davfs2.conf <<\'GVM_DAVFS2_EOF\'\n'
+                '# BEGIN GOLD-VM-MANAGER DAVFS2\n'
+                'use_locks 0\n'
+                'delay_upload 0\n'
+                'dir_refresh 1\n'
+                'file_refresh 1\n'
+                'use_proxy 0\n'
+                '# END GOLD-VM-MANAGER DAVFS2\n'
+                'GVM_DAVFS2_EOF\n'
                 '  DAV_PASS="$(tr -d "\\r\\n" < /run/gold-secrets/dav-secret)"\n'
                 '  : > /etc/davfs2/secrets\n'
                 '  chmod 0600 /etc/davfs2/secrets'
@@ -452,11 +462,26 @@ mount -t iso9660 -o ro LABEL=GVMSECRETS /run/gold-secrets 2>/dev/null || true"""
                 opts = 'ro' if read_only else 'rw'
                 q_dest = shlex.quote(safe_dest)
                 q_url = shlex.quote(f'http://{HOST_IP}:{share_port}/{safe_name}/')
+                pid_file = f'/var/run/mount.davfs/mnt-shared-{safe_name}.pid'
+                q_pid = shlex.quote(pid_file)
                 mount_lines.append(
                     f'  printf "%s goldshare %s\\n" {q_dest} "$DAV_PASS" >> /etc/davfs2/secrets\n'
-                    f'  mkdir -p {q_dest} && (mount -t davfs -o {opts},uid=golduser,gid=golduser,file_mode=0644,dir_mode=0755 {q_url} {q_dest} '
-                    f'&& ([ -w /dev/ttyS0 ] && echo "gold-share-mounted: {safe_name}" > /dev/ttyS0 || true) '
-                    f'|| ([ -w /dev/ttyS0 ] && echo "gold-share-mount-failed: {safe_name}" > /dev/ttyS0 || true))'
+                    f'  mkdir -p {q_dest}\n'
+                    f'  _gvm_mounted=0\n'
+                    f'  for _gvm_try in 1 2 3; do\n'
+                    f'    if timeout 3 mount -t davfs -o {opts},uid=golduser,gid=golduser,file_mode=0644,dir_mode=0755 {q_url} {q_dest} && mountpoint -q {q_dest}; then\n'
+                    f'      _gvm_mounted=1\n'
+                    f'      break\n'
+                    f'    fi\n'
+                    f'    if mountpoint -q {q_dest}; then umount -l {q_dest} 2>/dev/null || true; fi\n'
+                    f'    rm -f {q_pid}\n'
+                    f'    sleep 1\n'
+                    f'  done\n'
+                    f'  if [ "$_gvm_mounted" = "1" ]; then\n'
+                    f'    [ -w /dev/ttyS0 ] && echo "gold-share-mounted: {safe_name}" > /dev/ttyS0 || true\n'
+                    f'  else\n'
+                    f'    [ -w /dev/ttyS0 ] && echo "gold-share-mount-failed: {safe_name}" > /dev/ttyS0 || true\n'
+                    f'  fi'
                 )
             mount_lines.append('  unset DAV_PASS\nfi')
         mount_block = '\n'.join(mount_lines)
@@ -852,6 +877,43 @@ def build_seed_iso(
         os.chmod(seed_iso, 0o600)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _scan_serial_for_share_mount_failures(
+    serial_log: Path, offset: int, allowed_names: set[str], existing: list[str],
+) -> tuple[int, list[str]]:
+    """Incrementally scan serial.log for whitelisted `gold-share-mount-failed: <name>` markers."""
+    if not allowed_names or len(existing) >= 16:
+        return offset, existing
+    try:
+        fd = _open_serial_ro(serial_log)
+    except OSError:
+        return offset, existing
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= offset:
+            return offset, existing
+        read_start = max(0, offset - 128)
+        os.lseek(fd, read_start, os.SEEK_SET)
+        chunk = os.read(fd, 65536)
+        new_offset = read_start + len(chunk)
+    finally:
+        os.close(fd)
+    text = chunk.decode('utf-8', errors='replace')
+    found = list(existing)
+    seen = set(found)
+    prefix = 'gold-share-mount-failed:'
+    for line in text.splitlines():
+        idx = line.find(prefix)
+        if idx < 0:
+            continue
+        name = line[idx + len(prefix):].strip()
+        if name in allowed_names and name not in seen:
+            found.append(name)
+            seen.add(name)
+            if len(found) >= 16:
+                break
+    return new_offset, found
 
 
 def _scan_serial_for_marker(serial_log: Path, offset: int, marker: str) -> tuple[int, bool]:
@@ -1326,6 +1388,8 @@ def _run_vm_windows_qemu(
         mihomo_scan_offset = 0
         clip_unenforced_offset = 0
         clip_enforced_offset = 0
+        share_fail_offset = 0
+        allowed_share_names = {str(s['name']).replace('/', '_') for s in enabled_shares}
 
         def _eject_and_wipe_secrets() -> None:
             nonlocal ejected_secrets
@@ -1396,6 +1460,14 @@ def _run_vm_windows_qemu(
                         if saw_en:
                             status['clipboard_guest_enforced'] = True
                             _write_status(vdir, status)
+                if allowed_share_names:
+                    prev_fails = list(status.get('share_mount_failures') or [])
+                    share_fail_offset, cur_fails = _scan_serial_for_share_mount_failures(
+                        serial_log, share_fail_offset, allowed_share_names, prev_fails,
+                    )
+                    if cur_fails != prev_fails:
+                        status['share_mount_failures'] = cur_fails
+                        _write_status(vdir, status)
                 if not ejected_secrets:
                     secrets_scan_offset, saw_secrets = _scan_serial_for_marker(serial_log, secrets_scan_offset, secrets_marker)
                     if saw_secrets:

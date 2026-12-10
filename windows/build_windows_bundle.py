@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WINDOWS_PYTHON_FILES = (
     'bootstrap.py',
     'manager.py',
+    'addon_bridge.py',
     'github_star.py',
     'platform_compat.py',
     'diagnostics.py',
@@ -69,7 +70,6 @@ EXAMPLE_FILES = (
 
 # Modules that are strictly macOS-only (guarded behind `if not pcompat.IS_WINDOWS:`).
 MACOS_ONLY_MODULES = frozenset({
-    'addon_bridge',
     'lifecycle',
     'vm_deletion',
     'vm_disk_growth',
@@ -288,7 +288,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.verify_only:
         snap = verify_windows_closure(ROOT)
-        print(json.dumps({'ok': True, 'file_count': len(snap)}))
+        inv = verify_version_and_policy_invariants(ROOT)
+        print(json.dumps({'ok': True, 'file_count': len(snap), **inv}))
         return 0
     if args.output is None:
         raise SystemExit('--output is required unless --verify-only is set')

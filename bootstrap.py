@@ -157,6 +157,8 @@ def main():
     if '--emit-url' in sys.argv[1:]:
         # Only the native wrapper consumes this captured pipe; never write it to logs.
         print(url)
+        if '--emit-native-nonce' in sys.argv[1:] and isinstance(info.get('native_nonce'), str) and info['native_nonce']:
+            print('NATIVE_NONCE=' + info['native_nonce'])
     elif pcompat.IS_WINDOWS:
         # On Windows, launch native WebView2 shell only; never leak #token= into default browser history (P2-9).
         win_exe = HERE.parent / 'GoldVMManager.exe'

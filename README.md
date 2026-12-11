@@ -5,6 +5,16 @@
 [![每日拉取](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fwbw20000%2Fgold-vm-manager%2Fstats%2Fbadge-clones-zh.json)](https://github.com/wbw20000/gold-vm-manager/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/wbw20000/gold-vm-manager?label=Stars&color=eab308)](https://github.com/wbw20000/gold-vm-manager/stargazers)
 
+---
+
+## 👉 [🚀 Quick Start · 15 步真实界面图文保姆级完整操作手册（点击直达官网）](https://goldvmmanager.com/quickstart)
+
+[![打开 15 步图文 Quick Start 手册](https://img.shields.io/badge/%F0%9F%93%96_%E7%82%B9%E5%87%BB%E6%89%93%E5%BC%80_Quick_Start-%E6%96%B0%E6%89%8B_15_%E6%AD%A5%E5%9B%BE%E6%96%87%E4%BF%9D%E5%A7%86%E7%BA%A7%E6%93%8D%E4%BD%9C%E6%89%8B%E5%86%8C-c99a2e?style=for-the-badge)](https://goldvmmanager.com/quickstart)
+
+**零基础从零跑通（配 15 张高清真实界面截图）**：涵盖三大隔离特点、三种安装方式、**先开代理选国内镜像**准备环境、样例 YAML 配置独立节点，以及可选升级 **Gold AgentBox（小 C）** 免切屏派活全流程。
+
+---
+
 在 Apple Silicon Mac 上，为 Claude Desktop 和 Claude Code 准备一台独立的 Debian 桌面。也可以创建完整的 macOS 虚拟机。每台机器独立配置代理和共享目录，项目目录默认只读。
 
 **[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.17）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.17/Gold-VM-Manager-1.7.17-arm64.dmg) · [下载 Windows x64 安装包（v1.7.17）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.17/Gold-VM-Manager-1.7.17-win64-setup.exe) · [可选信箱扩展（3 种安装方式）](#可选扩展goldvmmanager-mailbox-单向信箱3-种安装方式) · [通用“会蹬模型” Skill（一键复制）](skills/ai-driving-rhythm/README.md) · [English](README.en.md)

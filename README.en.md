@@ -5,6 +5,16 @@
 [![Daily Pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fwbw20000%2Fgold-vm-manager%2Fstats%2Fbadge-clones-en.json)](https://github.com/wbw20000/gold-vm-manager/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/wbw20000/gold-vm-manager?label=stars&color=eab308)](https://github.com/wbw20000/gold-vm-manager/stargazers)
 
+---
+
+## 👉 [🚀 Quick Start · 15-Step Visual Setup Guide With Real UI Screenshots (Official Site)](https://goldvmmanager.com/quickstart?lang=en)
+
+[![Open 15-Step Visual Quick Start Guide](https://img.shields.io/badge/%F0%9F%93%96_OPEN_VISUAL_QUICK_START-15--Step_Illustrated_Guide-c99a2e?style=for-the-badge)](https://goldvmmanager.com/quickstart?lang=en)
+
+**Zero-to-running visual manual (15 real UI screenshots)**: covers core isolation principles, all 3 install paths, proxy-first mirror setup, sample YAML proxy node config, and optional **Gold AgentBox** one-sentence delegation.
+
+---
+
 Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon Mac, or create a full macOS VM. Configure proxy access and shared folders per machine. Project folders are read-only by default.
 
 **[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS (v1.7.17)](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.17/Gold-VM-Manager-1.7.17-arm64.dmg) · [Download for Windows x64 (v1.7.17)](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.17/Gold-VM-Manager-1.7.17-win64-setup.exe) · [Optional Mailbox Extension (3 Install Paths)](#optional-extension-goldvmmanager-mailbox-3-ways-to-install) · [简体中文](README.md)

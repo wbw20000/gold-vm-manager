@@ -31,6 +31,10 @@ class SymlinkPathError(ValueError):
 
 def safe_path(path, must_exist=True):
     path = Path(path)
+    if not path.is_absolute():
+        validate_name(str(path))
+        path = VM_ROOT / path
+        must_exist = False
     raw = str(path)
     if not path.is_absolute() or '..' in path.parts or raw.startswith('//') or raw.startswith('\\\\'):
         raise ValueError('路径必须是规范绝对路径')

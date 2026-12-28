@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "repo": "wbw20000/gold-vm-manager",
-  "updated_at": "2026-12-27T07:27:08Z",
-  "updated_date_utc": "2026-12-27",
+  "updated_at": "2026-12-28T08:24:32Z",
+  "updated_date_utc": "2026-12-28",
   "stars": 18,
   "forks": 11,
   "traffic_available": false,
@@ -187,6 +187,10 @@
     "2026-12-27": {
       "release_total": 360,
       "release_delta": 4
+    },
+    "2026-12-28": {
+      "release_total": 360,
+      "release_delta": 0
     }
   }
 }

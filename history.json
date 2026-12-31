@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "repo": "wbw20000/gold-vm-manager",
-  "updated_at": "2026-12-30T08:05:43Z",
-  "updated_date_utc": "2026-12-30",
+  "updated_at": "2026-12-31T08:06:55Z",
+  "updated_date_utc": "2026-12-31",
   "stars": 18,
   "forks": 11,
   "traffic_available": false,
@@ -11,10 +11,10 @@
   "views_14d_count": 402,
   "views_14d_uniques": 149,
   "latest_release": "v1.7.21",
-  "release_downloads_total": 365,
-  "release_dmg_total": 124,
-  "latest_release_downloads": 34,
-  "latest_release_dmg_downloads": 9,
+  "release_downloads_total": 370,
+  "release_dmg_total": 126,
+  "latest_release_downloads": 39,
+  "latest_release_dmg_downloads": 11,
   "daily": {
     "2026-11-22": {
       "clones": 50,
@@ -199,6 +199,10 @@
     "2026-12-30": {
       "release_total": 365,
       "release_delta": 2
+    },
+    "2026-12-31": {
+      "release_total": 370,
+      "release_delta": 5
     }
   }
 }

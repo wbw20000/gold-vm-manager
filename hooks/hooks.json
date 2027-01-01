@@ -1,0 +1,6 @@
+{
+  "description": "gold-vm-guard: one tool.call hook that blocks guest-image wipes and one session.start hook that records the egress fingerprint at session start so mid-run drift is visible in the transcript. Needs CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1.",
+  "modules": [
+    "./register.ts"
+  ]
+}

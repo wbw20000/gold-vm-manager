@@ -1,0 +1,20 @@
+{
+  "name": "gold-vm-guard",
+  "version": "1.7.20",
+  "description": "Isolation guard for Claude Code running on Apple Silicon: warns when the session's egress IP or hardware fingerprint drifts mid-run (VPN node hops, dock network changes, shared payment cards) — the churn pattern behind false-positive account flags — and blocks Bash commands that wipe the guest VM image.",
+  "author": {
+    "name": "wbw20000",
+    "url": "https://github.com/wbw20000/gold-vm-manager"
+  },
+  "homepage": "https://github.com/wbw20000/gold-vm-manager",
+  "repository": "https://github.com/wbw20000/gold-vm-manager",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "claude-mods",
+    "isolation",
+    "sandbox",
+    "apple-silicon",
+    "virtual-machine"
+  ]
+}
